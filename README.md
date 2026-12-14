@@ -4,8 +4,9 @@ Self-hosted notes & personal diary with at-rest encryption, real-time sync acros
 an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA frontend
 (Tauri v2 for desktop/mobile).
 
-> **Status: early development.** Done so far: schema/migrations, field encryption and blind-index
-> search primitives. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+> **Status: early development.** Done so far: schema/migrations, field encryption, blind-index
+> search primitives, and authentication (register/login, refresh rotation, CAPTCHA, password
+> reset, admin seeding, rate limits, RBAC). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Running with Podman or Docker
 
@@ -15,7 +16,9 @@ podman compose up -d       # or: docker compose up -d
 podman compose --profile dev up -d   # adds Mailpit at http://localhost:8025
 ```
 
-The app listens on `http://127.0.0.1:8080` (`/healthz`, `/readyz`). Migrations run at startup.
+The app listens on `http://127.0.0.1:8080` (`/healthz`, `/readyz`). Migrations run at startup, and
+the `ADMIN_*` account from `.env` is created if it does not exist (`notes-server seed-admin` does only
+that and exits).
 
 ## Development & tests
 
@@ -26,6 +29,7 @@ Postgres and Valkey from compose are published on `127.0.0.1:55432` / `:56379`; 
 podman compose up -d postgres valkey
 cd backend
 export DATABASE_URL=postgres://notes:<POSTGRES_PASSWORD>@127.0.0.1:55432/notes
+export REDIS_URL=redis://:<VALKEY_PASSWORD>@127.0.0.1:56379/0
 cargo test                                  # unit + integration (one throwaway DB per test)
 cargo test --lib                            # unit tests only, no database needed
 cargo clippy --all-targets -- -D warnings

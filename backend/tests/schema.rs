@@ -1,9 +1,9 @@
 //! Runs against a real Postgres: `#[sqlx::test]` creates a throwaway database per test from
 //! `DATABASE_URL` and applies `migrations/` first.
-use axum::{body::Body, http::Request};
-use notes_server::presentation::{AppState, router};
+mod common;
+
+use axum::http::Method;
 use sqlx::PgPool;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn insert_user(db: &PgPool, email: &str) -> Result<Uuid, sqlx::Error> {
@@ -79,16 +79,8 @@ async fn deleting_a_user_cascades(db: PgPool) {
 
 #[sqlx::test]
 async fn readyz_reports_database(db: PgPool) {
-    let res = router(AppState { db: db.clone() })
-        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-
+    let t = common::app(db.clone()).await;
+    assert_eq!(t.call(Method::GET, "/readyz", &[], None).await.status, 200);
     db.close().await;
-    let res = router(AppState { db })
-        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 503);
+    assert_eq!(t.call(Method::GET, "/readyz", &[], None).await.status, 503);
 }
