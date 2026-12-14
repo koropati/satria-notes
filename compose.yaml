@@ -39,7 +39,7 @@ services:
     environment:
       POSTGRES_USER: notes
       POSTGRES_DB: notes
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD:  # value comes from .env
     volumes:
       - pg:/var/lib/postgresql/data
     # Published on localhost only, so `cargo test` / `cargo run` on the host can reach it.
@@ -54,15 +54,16 @@ services:
 
   valkey:
     image: docker.io/valkey/valkey:9-alpine
-    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?set VALKEY_PASSWORD in .env}", "--appendonly", "yes"]
+    # Password stays out of the compose file and `ps`: read from env, fed to valkey via stdin config.
+    entrypoint: ["sh", "-c", "printf 'requirepass %s\nappendonly yes\n' \"$$VALKEY_PASSWORD\" | exec docker-entrypoint.sh valkey-server -"]
     environment:
-      REDISCLI_AUTH: ${VALKEY_PASSWORD}
+      VALKEY_PASSWORD:  # value comes from .env
     volumes:
       - valkey:/data
     ports:
       - "127.0.0.1:${VALKEY_PORT:-56379}:6379"
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$VALKEY_PASSWORD\" valkey-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
