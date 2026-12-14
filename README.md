@@ -4,16 +4,32 @@ Self-hosted notes & personal diary with at-rest encryption, real-time sync acros
 an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA frontend
 (Tauri v2 for desktop/mobile).
 
-> **Status: early development.** Only the service skeleton exists so far. See
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design being implemented.
+> **Status: early development.** Done so far: schema/migrations, field encryption and blind-index
+> search primitives. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
-## Development
+## Running with Podman or Docker
 
 ```sh
+cp .env.example .env       # fill in the secrets (commands are in the comments)
+podman compose up -d       # or: docker compose up -d
+podman compose --profile dev up -d   # adds Mailpit at http://localhost:8025
+```
+
+The app listens on `http://127.0.0.1:8080` (`/healthz`, `/readyz`). Migrations run at startup.
+
+## Development & tests
+
+Postgres and Valkey from compose are published on `127.0.0.1:55432` / `:56379`; uncomment
+`DATABASE_URL` / `REDIS_URL` in `.env` to run the backend on the host.
+
+```sh
+podman compose up -d postgres valkey
 cd backend
-cargo test
+export DATABASE_URL=postgres://notes:<POSTGRES_PASSWORD>@127.0.0.1:55432/notes
+cargo test                                  # unit + integration (one throwaway DB per test)
+cargo test --lib                            # unit tests only, no database needed
 cargo clippy --all-targets -- -D warnings
-cargo run            # http://localhost:8080/healthz
+cargo run
 ```
 
 ## Contributing

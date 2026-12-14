@@ -3,23 +3,19 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use axum::{Router, routing::get};
+use notes_server::config::Config;
+use notes_server::presentation::{AppState, router};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
-
-fn port() -> u16 {
-    std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080)
-}
-
-fn app() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok" }))
-}
 
 /// `notes-server healthcheck`: used by the container HEALTHCHECK so the runtime image needs no curl.
 fn healthcheck() -> ExitCode {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let probe = || -> std::io::Result<bool> {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -35,54 +31,73 @@ fn healthcheck() -> ExitCode {
     }
 }
 
+/// Postgres may still be starting (compose/quadlet): retry for about a minute.
+async fn connect_db(url: &str) -> Result<PgPool, sqlx::Error> {
+    let mut attempt = 0;
+    loop {
+        match PgPoolOptions::new()
+            .max_connections(16)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(url)
+            .await
+        {
+            Ok(pool) => return Ok(pool),
+            Err(e) if attempt < 20 => {
+                attempt += 1;
+                tracing::warn!(attempt, error = %e, "database not reachable yet, retrying");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { () = ctrl_c => {}, () = term => {} }
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env()?;
+    let db = connect_db(&config.database_url).await?;
+    sqlx::migrate!("./migrations").run(&db).await?;
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "listening");
+    axum::serve(listener, router(AppState { db }))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         return healthcheck();
     }
+    let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port()));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
+    match serve().await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            tracing::error!(%addr, error = %e, "bind failed");
-            return ExitCode::FAILURE;
+            tracing::error!(error = %e, "fatal");
+            ExitCode::FAILURE
         }
-    };
-    tracing::info!(%addr, "listening");
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    if let Err(e) = axum::serve(listener, app())
-        .with_graceful_shutdown(shutdown)
-        .await
-    {
-        tracing::error!(error = %e, "server error");
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn healthz_returns_ok() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app()).await.unwrap() });
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        assert!(
-            out.starts_with("HTTP/1.0 200") || out.starts_with("HTTP/1.1 200"),
-            "{out}"
-        );
-        assert!(out.ends_with("ok"));
     }
 }
