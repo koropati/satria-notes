@@ -125,4 +125,13 @@ impl UserRepository for PgUserRepository {
             .map_err(db_err)?;
         Ok(n)
     }
+
+    async fn key_salt(&self, id: Uuid) -> Result<Option<Vec<u8>>, DomainError> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT key_salt FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| r.0))
+    }
 }

@@ -5,8 +5,9 @@ an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA fron
 (Tauri v2 for desktop/mobile).
 
 > **Status: early development.** Done so far: schema/migrations, field encryption, blind-index
-> search primitives, and authentication (register/login, refresh rotation, CAPTCHA, password
-> reset, admin seeding, rate limits, RBAC). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+> search, authentication (register/login, refresh rotation, CAPTCHA, password reset, admin
+> seeding, rate limits, RBAC), and the notes/diary API (encrypted CRUD, checklists, labels,
+> archive/trash, keyset pagination, encrypted search). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Running with Podman or Docker
 
@@ -32,6 +33,7 @@ export DATABASE_URL=postgres://notes:<POSTGRES_PASSWORD>@127.0.0.1:55432/notes
 export REDIS_URL=redis://:<VALKEY_PASSWORD>@127.0.0.1:56379/0
 cargo test                                  # unit + integration (one throwaway DB per test)
 cargo test --lib                            # unit tests only, no database needed
+cargo test -- --ignored --nocapture         # search latency check (3,000 notes, < 50 ms)
 cargo clippy --all-targets -- -D warnings
 cargo run
 ```

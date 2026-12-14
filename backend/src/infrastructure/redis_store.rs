@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::domain::DomainError;
 use crate::domain::auth::{RateLimiter, Session, SessionStore};
+use crate::domain::entry::SearchCache;
 
 pub const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
 const RESET_TTL_SECS: u64 = 30 * 60;
@@ -306,5 +307,59 @@ impl RateLimiter for RedisStore {
             });
         }
         Ok(())
+    }
+}
+
+const SEARCH_TTL_SECS: u64 = 5 * 60;
+
+#[async_trait]
+impl SearchCache for RedisStore {
+    async fn get(&self, user_id: Uuid, key: &str) -> Result<Option<Vec<Uuid>>, DomainError> {
+        let mut con = self.con.clone();
+        let generation: Option<u64> = redis::cmd("GET")
+            .arg(self.key(&format!("sgen:{user_id}")))
+            .query_async(&mut con)
+            .await
+            .map_err(redis_err)?;
+        let hit: Option<String> = redis::cmd("GET")
+            .arg(self.key(&format!(
+                "search:{user_id}:{}:{key}",
+                generation.unwrap_or(0)
+            )))
+            .query_async(&mut con)
+            .await
+            .map_err(redis_err)?;
+        Ok(hit.and_then(|ids| serde_json::from_str(&ids).ok()))
+    }
+
+    async fn put(&self, user_id: Uuid, key: &str, ids: &[Uuid]) -> Result<(), DomainError> {
+        let mut con = self.con.clone();
+        let generation: Option<u64> = redis::cmd("GET")
+            .arg(self.key(&format!("sgen:{user_id}")))
+            .query_async(&mut con)
+            .await
+            .map_err(redis_err)?;
+        let value = serde_json::to_string(ids).map_err(DomainError::internal)?;
+        redis::cmd("SET")
+            .arg(self.key(&format!(
+                "search:{user_id}:{}:{key}",
+                generation.unwrap_or(0)
+            )))
+            .arg(value)
+            .arg("EX")
+            .arg(SEARCH_TTL_SECS)
+            .query_async::<()>(&mut con)
+            .await
+            .map_err(redis_err)
+    }
+
+    /// Bumping the generation orphans every cached result; they expire on their own TTL.
+    async fn invalidate(&self, user_id: Uuid) -> Result<(), DomainError> {
+        let mut con = self.con.clone();
+        redis::cmd("INCR")
+            .arg(self.key(&format!("sgen:{user_id}")))
+            .query_async::<()>(&mut con)
+            .await
+            .map_err(redis_err)
     }
 }
