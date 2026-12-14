@@ -1,4 +1,10 @@
 //! Pure business types and the ports the application layer depends on. No framework code here.
+pub mod auth;
+mod error;
+mod user;
+
+pub use error::DomainError;
+pub use user::{Role, User, UserStatus};
 
 /// Index token stored in `search_tokens` / `labels.name_bidx` (truncated HMAC-SHA256).
 pub type BlindToken = [u8; 16];

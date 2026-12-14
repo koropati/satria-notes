@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use notes_server::config::Config;
-use notes_server::presentation::{AppState, router};
+use notes_server::presentation::router;
+use notes_server::{BoxError, seed_admin, wire};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
@@ -70,30 +71,45 @@ async fn shutdown_signal() {
     tokio::select! { () = ctrl_c => {}, () = term => {} }
 }
 
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+/// `serve` (default) runs the API; `seed-admin` only creates the admin account and exits.
+async fn run(seed_only: bool) -> Result<(), BoxError> {
     let config = Config::from_env()?;
     let db = connect_db(&config.database_url).await?;
     sqlx::migrate!("./migrations").run(&db).await?;
+    let state = wire(&config, db, "notes:", None).await?;
+    seed_admin(&config, &state).await?;
+    if seed_only {
+        return Ok(());
+    }
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
-    axum::serve(listener, router(AppState { db }))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        return healthcheck();
+    let command = std::env::args().nth(1);
+    match command.as_deref() {
+        None | Some("serve" | "seed-admin") => {}
+        Some("healthcheck") => return healthcheck(),
+        Some(other) => {
+            eprintln!("unknown command {other:?}; use serve | seed-admin | healthcheck");
+            return ExitCode::FAILURE;
+        }
     }
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    match serve().await {
+    match run(command.as_deref() == Some("seed-admin")).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "fatal");
