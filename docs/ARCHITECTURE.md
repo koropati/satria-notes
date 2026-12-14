@@ -1,0 +1,110 @@
+# Architecture
+
+Self-hosted notes & personal diary. Rust (axum) backend, React + TypeScript PWA frontend
+(packaged with Tauri v2 for desktop/mobile), PostgreSQL 17, Valkey (Redis protocol).
+
+## Layers (single crate, `backend/src/`)
+
+| Layer | Contains | May depend on |
+|---|---|---|
+| `domain/` | entities, value objects, `DomainError`, traits (repositories, `Cipher`, `BlindIndexer`, `BlobStore`, `Mailer`, `EventBus`, `Cache`, `LinkFetcher`) | nothing framework-specific |
+| `application/` | use cases, DTOs, encrypt/decrypt boundary | `domain` |
+| `infrastructure/` | sqlx repositories, Redis adapters, crypto, mailer (lettre), SSRF-safe link fetcher, media processing, filesystem blob store | `domain` |
+| `presentation/` | axum routes/handlers, WebSocket hub, middleware (auth, RBAC, rate limit, security headers), problem+json errors | `application` |
+
+Wiring happens once in `main.rs` with `Arc<dyn Trait>`.
+
+## Database (PostgreSQL 17)
+
+Every `*_enc` column is `BYTEA` = `ver(1) ‖ nonce(24) ‖ ciphertext ‖ tag(16)`.
+
+```
+users(id, email CITEXT UNIQUE, name, password_hash, role admin|user, status active|suspended,
+      key_salt BYTEA(32), created_at, updated_at, last_login_at)
+entries(id UUIDv7, user_id → users CASCADE, kind note|diary, title_enc, body_enc,
+        color, pinned, archived, trashed_at, entry_date DATE (diary), version INT, created_at, updated_at)
+  -- body = encrypted JSON {format: text|markdown|checklist, text?, items?[{id,text,checked}], mood?}
+labels(id, user_id, name_enc, name_bidx BYTEA(16), UNIQUE(user_id, name_bidx))
+entry_labels(entry_id, label_id)
+media(id, user_id, entry_id, mime, size_bytes, width, height, storage_key, thumb_key, caption_enc)
+link_previews(id, entry_id, url_enc, meta_enc, image_media_id, favicon_media_id, status)
+search_tokens(user_id, token BYTEA(16), entry_id, PRIMARY KEY(user_id, token, entry_id))
+```
+
+Checklists live inside the encrypted body (an encrypted blob cannot be queried as JSONB).
+
+## Encryption
+
+- `ENCRYPTION_MASTER_KEY` (32 bytes, base64) + per-user random `key_salt`:
+  - `enc_key = HKDF-SHA256(salt, master, "notes/v1/enc")`
+  - `idx_key = HKDF-SHA256(salt, master, "notes/v1/bidx")`
+- XChaCha20-Poly1305, random 192-bit nonce per field, AAD = `table:column:row_id`.
+- Keys are not derived from the password, so password reset never loses data.
+- Media files on disk are encrypted with the same per-user key.
+- Scope: protects DB dumps, backups and disk. It is **not** end-to-end encryption: whoever
+  controls the server and its `.env` can decrypt. No API exposes one user's content to another,
+  admins included.
+- Rule: no plaintext user content in Redis (cache, pub/sub, sessions).
+
+### Blind index search
+
+NFKC → lowercase → strip diacritics → words; tokens = word + edge prefixes (3..=12 chars);
+stored as `HMAC-SHA256(idx_key, token)[..16]`. Query = AND across tokens via
+`GROUP BY entry_id HAVING count(DISTINCT token) = n`. Result IDs cached in Redis under a
+per-user generation counter bumped on every write. Leaks token frequency within one user's data.
+
+## Auth
+
+- Argon2id m=64 MiB, t=3, p=1, behind a semaphore (4 concurrent hashes).
+- Access JWT (HS256, 10 min). Refresh token: opaque 256-bit, HttpOnly/Secure/SameSite=Strict
+  cookie, stored hashed in Redis, rotated on every use; reuse of a rotated token revokes the family.
+  Native (Tauri) clients send `X-Client: native` and receive it in the body instead.
+- Suspend / role change / password reset set `authz:{uid}:min_iat` → older JWTs rejected at once.
+- CAPTCHA: ALTCHA v2 protocol (widget `altcha` 3.x, PBKDF2/SHA-256), HMAC-signed challenge with
+  expiry, replay blocked with `SET NX EX`. Login, register, forgot-password.
+- Forgot password: always 202; token hashed in Redis (30 min, single active token per user).
+- Rate limits (Redis fixed window): auth 10/min/IP + 5/15 min/email, API 300/min/user.
+- Admin seeding from `ADMIN_NAME`/`ADMIN_EMAIL`/`ADMIN_PASSWORD`, idempotent, at startup and via
+  `notes-server seed-admin`. An admin cannot demote/suspend/delete themselves or the last admin.
+
+## API (`/api/v1`, errors as `application/problem+json`)
+
+```
+POST auth/register|login|refresh|logout|forgot|reset    GET captcha    GET|PATCH me
+GET  entries?kind=&view=active|archived|trash&label=&cursor=&limit=
+GET  entries/diary?from=&to=
+POST entries   GET|PATCH|DELETE entries/{id}            (PATCH carries `version`, 409 on conflict)
+POST entries/{id}/restore   DELETE entries/{id}/purge   POST entries/trash/empty
+POST entries/{id}/checklist/{item_id}/toggle
+GET|POST labels   PATCH|DELETE labels/{id}   PUT entries/{id}/labels
+POST media   GET media/{id}[/thumb]?sig&exp   PATCH|DELETE media/{id}
+POST entries/{id}/links {url} → 202
+GET  search?q=&kind=
+POST ws/ticket   GET /ws?ticket=
+GET  admin/users?q=&role=&status=&cursor=   PATCH|DELETE admin/users/{id}
+POST admin/users/{id}/reset-password        GET admin/metrics
+GET  /healthz   /readyz
+```
+
+- Media: magic-byte sniffing (JPEG/PNG/WebP/GIF), ≤15 MB, decode under `image::Limits`,
+  480 px WebP thumbnails (re-encoding strips EXIF/GPS), HMAC-signed URLs (5 min).
+- Link previews: http/https on 80/443 only; resolver rejects loopback/private/link-local/CGNAT/
+  multicast/ULA/IPv4-mapped and connects to the vetted IP (no DNS rebinding); ≤3 redirects,
+  each re-checked; 5 s, 1 MB cap; og:image and favicon stored as media.
+
+## WebSocket
+
+- Client → server: `{"type":"ping"}` only; all writes go through REST.
+- Server → client:
+  `{"type":"entry.created|entry.updated|entry.trashed|entry.restored|entry.purged|checklist.toggled|label.changed|media.added|link.ready","id","version","origin","patch"}`.
+  `patch` carries only non-sensitive fields (pinned, archived, color, item_id, checked); for
+  content changes the client refetches the entry. A tab ignores events whose `origin` is its own
+  `X-Client-Id`.
+- Each instance: one `PSUBSCRIBE events:*`, fan-out to local per-user `broadcast` channels.
+
+## Deployment
+
+Release published → GitHub Actions builds `ghcr.io/koropati/satria-notes:<tag>` and moves the
+`release` tag → home server's `podman-auto-update` (every 2 min) pulls it and restarts; the unit
+uses `Notify=healthy`, so an unhealthy new image is rolled back automatically.
+Installer: `home-server/notes/notes-install.sh`.
