@@ -13,6 +13,8 @@ pub trait UserRepository: Send + Sync {
     async fn set_password(&self, id: Uuid, password_hash: &str) -> Result<(), DomainError>;
     async fn touch_login(&self, id: Uuid) -> Result<(), DomainError>;
     async fn count(&self) -> Result<i64, DomainError>;
+    /// Per-user HKDF salt (cheap lookup used on every content request).
+    async fn key_salt(&self, id: Uuid) -> Result<Option<Vec<u8>>, DomainError>;
 }
 
 #[async_trait]

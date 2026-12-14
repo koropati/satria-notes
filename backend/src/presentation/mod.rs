@@ -1,14 +1,16 @@
 pub mod auth;
+pub mod entries;
 pub mod error;
 
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Router, extract::State, http::StatusCode};
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
 use crate::application::auth::AuthService;
+use crate::application::entries::EntryService;
 use crate::domain::auth::RateLimiter;
 use crate::infrastructure::redis_store::RedisStore;
 use auth::AdminUser;
@@ -19,6 +21,7 @@ pub struct AppState {
     pub db: PgPool,
     pub redis: RedisStore,
     pub auth: Arc<AuthService>,
+    pub entries: Arc<EntryService>,
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
     pub secure_cookies: bool,
@@ -34,6 +37,31 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/forgot", post(auth::forgot_password))
         .route("/auth/reset", post(auth::reset_password))
         .route("/me", get(auth::me))
+        .route("/entries", get(entries::list).post(entries::create))
+        .route("/entries/diary", get(entries::diary))
+        .route("/entries/trash/empty", post(entries::empty_trash))
+        .route(
+            "/entries/{id}",
+            get(entries::get)
+                .patch(entries::update)
+                .delete(entries::trash),
+        )
+        .route("/entries/{id}/restore", post(entries::restore))
+        .route("/entries/{id}/purge", delete(entries::purge))
+        .route(
+            "/entries/{id}/checklist/{item_id}/toggle",
+            post(entries::toggle_item),
+        )
+        .route("/entries/{id}/labels", put(entries::set_labels))
+        .route(
+            "/labels",
+            get(entries::list_labels).post(entries::create_label),
+        )
+        .route(
+            "/labels/{id}",
+            axum::routing::patch(entries::rename_label).delete(entries::delete_label),
+        )
+        .route("/search", get(entries::search))
         .route("/admin/metrics", get(admin_metrics));
 
     Router::new()

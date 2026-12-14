@@ -338,6 +338,9 @@ mod tests {
         async fn count(&self) -> Result<i64, DomainError> {
             Ok(self.0.lock().unwrap().len() as i64)
         }
+        async fn key_salt(&self, id: Uuid) -> Result<Option<Vec<u8>>, DomainError> {
+            Ok(self.0.lock().unwrap().get(&id).map(|u| u.key_salt.clone()))
+        }
     }
 
     /// "Hash" = prefix; verifying `None` always fails, like a dummy hash would.

@@ -10,9 +10,11 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use application::auth::AuthService;
+use application::entries::EntryService;
 use config::Config;
 use domain::auth::Mailer;
-use infrastructure::{captcha, jwt, mailer, password, pg_users, redis_store};
+use infrastructure::crypto::{HmacBlindIndexer, KeyDeriver, XChaChaCipher};
+use infrastructure::{captcha, jwt, mailer, password, pg_entries, pg_users, redis_store};
 use presentation::AppState;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -34,8 +36,18 @@ pub async fn wire(
         (None, None) => Arc::new(mailer::DisabledMailer),
     };
     let secret = config.jwt_secret.as_bytes();
+    let users = Arc::new(pg_users::PgUserRepository(db.clone()));
+    let keys = KeyDeriver::new(config.master_key.clone());
+    let entries = EntryService {
+        users: users.clone(),
+        entries: Arc::new(pg_entries::PgEntryRepository(db.clone())),
+        labels: Arc::new(pg_entries::PgLabelRepository(db.clone())),
+        cipher: Arc::new(XChaChaCipher(keys.clone())),
+        index: Arc::new(HmacBlindIndexer(keys)),
+        cache: Arc::new(redis.clone()),
+    };
     let auth = AuthService {
-        users: Arc::new(pg_users::PgUserRepository(db.clone())),
+        users,
         hasher: Arc::new(password::Argon2Hasher::new(4)?),
         sessions: Arc::new(redis.clone()),
         tokens: Arc::new(jwt::JwtTokens::new(secret)?),
@@ -49,6 +61,7 @@ pub async fn wire(
         limiter: Arc::new(redis.clone()),
         redis,
         auth: Arc::new(auth),
+        entries: Arc::new(entries),
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),
     })
