@@ -81,6 +81,18 @@ async fn run(seed_only: bool) -> Result<(), BoxError> {
     if seed_only {
         return Ok(());
     }
+    // Remove files left behind by deleted entries/users, at startup and every 6 hours.
+    let media = state.media.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(6 * 3600));
+        loop {
+            every.tick().await;
+            match media.gc().await {
+                Ok(r) => tracing::info!(rows = r.rows, blobs = r.blobs, "media gc"),
+                Err(e) => tracing::warn!(error = %e, "media gc failed"),
+            }
+        }
+    });
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

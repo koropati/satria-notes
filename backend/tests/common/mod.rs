@@ -48,6 +48,10 @@ pub fn test_config() -> Config {
         allow_registration: true,
         admin_seed: None,
         smtp: None,
+        media_dir: std::env::temp_dir()
+            .join(format!("notes-media-{}", uuid::Uuid::now_v7()))
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -116,6 +120,28 @@ impl TestApp {
             headers,
             body,
         }
+    }
+
+    pub async fn call_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let bytes = to_bytes(res.into_body(), 64 << 20).await.unwrap();
+        (status, headers, bytes.to_vec())
     }
 
     /// Fetches and solves a CAPTCHA like the browser widget would.

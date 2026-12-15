@@ -9,7 +9,7 @@ publish = false
 altcha = "1.1"
 argon2 = "0.6"
 async-trait = "0.1"
-axum = { version = "0.8.9", features = ["ws"] }
+axum = { version = "0.8.9", features = ["ws", "multipart"] }
 axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64 = "0.22"
 chacha20poly1305 = "0.11"
@@ -35,6 +35,12 @@ unicode-normalization = "0.1"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 zeroize = "1.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "charset", "gzip", "stream"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+scraper = "0.29"
+infer = "0.22"
+bytes = "1"
+subtle = "2.6"
 
 [profile.release]
 lto = "thin"
