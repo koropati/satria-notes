@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod auth;
 pub mod entries;
 pub mod error;
@@ -12,20 +13,20 @@ use axum::{Router, extract::State, http::StatusCode};
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
+use crate::application::admin::AdminService;
 use crate::application::auth::AuthService;
 use crate::application::entries::EntryService;
 use crate::application::media::{MAX_UPLOAD_BYTES, MediaService};
 use crate::domain::auth::RateLimiter;
 use crate::infrastructure::realtime::Hub;
 use crate::infrastructure::redis_store::RedisStore;
-use auth::AdminUser;
-use error::ApiError;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
     pub redis: RedisStore,
     pub auth: Arc<AuthService>,
+    pub admin: Arc<AdminService>,
     pub entries: Arc<EntryService>,
     pub media: Arc<MediaService>,
     pub hub: Arc<Hub>,
@@ -85,7 +86,16 @@ pub fn router(state: AppState) -> Router {
             get(media::list_links).post(media::add_link),
         )
         .route("/links/{id}", delete(media::delete_link))
-        .route("/admin/metrics", get(admin_metrics));
+        .route("/admin/metrics", get(admin::metrics))
+        .route("/admin/users", get(admin::list_users))
+        .route(
+            "/admin/users/{id}",
+            axum::routing::patch(admin::update_user).delete(admin::delete_user),
+        )
+        .route(
+            "/admin/users/{id}/reset-password",
+            post(admin::reset_password),
+        );
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -107,14 +117,4 @@ async fn readyz(State(s): State<AppState>) -> (StatusCode, &'static str) {
         return (StatusCode::SERVICE_UNAVAILABLE, "redis unavailable");
     }
     (StatusCode::OK, "ready")
-}
-
-async fn admin_metrics(
-    State(s): State<AppState>,
-    _admin: AdminUser,
-) -> Result<axum::Json<serde_json::Value>, ApiError> {
-    let users_total = s.auth.users.count().await?;
-    Ok(axum::Json(
-        serde_json::json!({ "users_total": users_total }),
-    ))
 }

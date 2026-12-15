@@ -8,7 +8,8 @@ an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA fron
 > search, authentication (register/login, refresh rotation, CAPTCHA, password reset, admin
 > seeding, rate limits, RBAC), and the notes/diary API (encrypted CRUD, checklists, labels,
 > archive/trash, keyset pagination, encrypted search), real-time sync over WebSocket + Redis
-> Pub/Sub, and encrypted photo uploads + SSRF-safe link previews. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+> Pub/Sub, encrypted photo uploads + SSRF-safe link previews, and the admin API (user management +
+> metrics). Next: the React/Tauri frontend. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Running with Podman or Docker
 

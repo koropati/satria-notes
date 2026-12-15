@@ -5,6 +5,7 @@ pub mod link_fetcher;
 pub mod mailer;
 pub mod media_store;
 pub mod password;
+pub mod pg_admin;
 pub mod pg_entries;
 pub mod pg_media;
 pub mod pg_users;
