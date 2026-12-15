@@ -11,10 +11,14 @@ use sqlx::PgPool;
 
 use application::auth::AuthService;
 use application::entries::EntryService;
+use application::media::MediaService;
 use config::Config;
 use domain::auth::Mailer;
 use infrastructure::crypto::{HmacBlindIndexer, KeyDeriver, XChaChaCipher};
-use infrastructure::{captcha, jwt, mailer, password, pg_entries, pg_users, realtime, redis_store};
+use infrastructure::{
+    captcha, jwt, link_fetcher, mailer, media_store, password, pg_entries, pg_media, pg_users,
+    realtime, redis_store,
+};
 use presentation::AppState;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -38,11 +42,25 @@ pub async fn wire(
     let secret = config.jwt_secret.as_bytes();
     let users = Arc::new(pg_users::PgUserRepository(db.clone()));
     let keys = KeyDeriver::new(config.master_key.clone());
+    let entry_repo = Arc::new(pg_entries::PgEntryRepository(db.clone()));
+    let cipher = Arc::new(XChaChaCipher(keys.clone()));
+    let media = MediaService {
+        users: users.clone(),
+        entries: entry_repo.clone(),
+        media: Arc::new(pg_media::PgMediaRepository(db.clone())),
+        links: Arc::new(pg_media::PgLinkRepository(db.clone())),
+        blobs: Arc::new(media_store::FsBlobStore::new(&config.media_dir)),
+        images: Arc::new(media_store::RustImageProcessor),
+        fetcher: Arc::new(link_fetcher::SafeFetcher::new()?),
+        cipher: cipher.clone(),
+        events: Arc::new(redis.clone()),
+        url_key: derive_label(secret, b"media-url"),
+    };
     let entries = EntryService {
         users: users.clone(),
-        entries: Arc::new(pg_entries::PgEntryRepository(db.clone())),
+        entries: entry_repo,
         labels: Arc::new(pg_entries::PgLabelRepository(db.clone())),
-        cipher: Arc::new(XChaChaCipher(keys.clone())),
+        cipher,
         index: Arc::new(HmacBlindIndexer(keys)),
         cache: Arc::new(redis.clone()),
         events: Arc::new(redis.clone()),
@@ -64,10 +82,21 @@ pub async fn wire(
         redis,
         auth: Arc::new(auth),
         entries: Arc::new(entries),
+        media: Arc::new(media),
         hub,
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),
     })
+}
+
+/// Independent subkey of a server secret for one purpose (HMAC-SHA256 with a label).
+fn derive_label(secret: &[u8], label: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(secret) else {
+        unreachable!("HMAC accepts keys of any length");
+    };
+    mac.update(label);
+    mac.finalize().into_bytes().to_vec()
 }
 
 /// Creates the `ADMIN_*` account when it does not exist yet. Safe to run on every start.

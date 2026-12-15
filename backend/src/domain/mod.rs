@@ -3,6 +3,7 @@ pub mod auth;
 pub mod entry;
 mod error;
 pub mod events;
+pub mod media;
 mod user;
 
 pub use error::DomainError;

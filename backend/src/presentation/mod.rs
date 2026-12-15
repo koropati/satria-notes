@@ -1,10 +1,12 @@
 pub mod auth;
 pub mod entries;
 pub mod error;
+pub mod media;
 pub mod ws;
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::{Router, extract::State, http::StatusCode};
 use sqlx::PgPool;
@@ -12,6 +14,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::application::auth::AuthService;
 use crate::application::entries::EntryService;
+use crate::application::media::{MAX_UPLOAD_BYTES, MediaService};
 use crate::domain::auth::RateLimiter;
 use crate::infrastructure::realtime::Hub;
 use crate::infrastructure::redis_store::RedisStore;
@@ -24,6 +27,7 @@ pub struct AppState {
     pub redis: RedisStore,
     pub auth: Arc<AuthService>,
     pub entries: Arc<EntryService>,
+    pub media: Arc<MediaService>,
     pub hub: Arc<Hub>,
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
@@ -66,6 +70,21 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/search", get(entries::search))
         .route("/ws/ticket", post(ws::ticket))
+        .route(
+            "/media",
+            post(media::upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+        )
+        .route(
+            "/media/{id}",
+            axum::routing::patch(media::set_caption).delete(media::delete),
+        )
+        .route("/media/{id}/{variant}", get(media::serve))
+        .route("/entries/{id}/media", get(media::list))
+        .route(
+            "/entries/{id}/links",
+            get(media::list_links).post(media::add_link),
+        )
+        .route("/links/{id}", delete(media::delete_link))
         .route("/admin/metrics", get(admin_metrics));
 
     Router::new()

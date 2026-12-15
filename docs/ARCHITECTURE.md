@@ -86,11 +86,21 @@ POST admin/users/{id}/reset-password        GET admin/metrics
 GET  /healthz   /readyz
 ```
 
-- Media: magic-byte sniffing (JPEG/PNG/WebP/GIF), ≤15 MB, decode under `image::Limits`,
-  480 px WebP thumbnails (re-encoding strips EXIF/GPS), HMAC-signed URLs (5 min).
-- Link previews: http/https on 80/443 only; resolver rejects loopback/private/link-local/CGNAT/
-  multicast/ULA/IPv4-mapped and connects to the vetted IP (no DNS rebinding); ≤3 redirects,
-  each re-checked; 5 s, 1 MB cap; og:image and favicon stored as media.
+- Media: `POST /media` (multipart `entry_id`, `file`, `caption`, ≤15 MB). Content is identified by
+  magic bytes (JPEG/PNG/WebP/GIF only), decoded under `image::Limits` (≤12 000 px per side,
+  ≤256 MiB), and a 480 px **lossless** WebP thumbnail is rendered (re-encoding strips EXIF/GPS;
+  lossy WebP would need the C libwebp). Original and thumbnail are encrypted with the owner's key
+  (AAD `media:original|thumb:{id}`) before reaching the `BlobStore` (filesystem; S3-ready trait).
+  `<img>` access uses HMAC-signed URLs bound to id + variant, expiring 1–2 h (hour-aligned so the
+  browser cache works), served with `nosniff`, `sandbox` CSP and `no-referrer`.
+- Cleanup: deleting media removes row then files; entry/user deletion cascades rows, and a GC
+  (startup + every 6 h) deletes files with no row and preview images no card uses (1 h grace).
+- Link previews: `POST /entries/{id}/links` → 202 `pending`, fetched in the background, then a
+  `link.ready` event. Only http(s) on 80/443; IP literals and every DNS answer must be public
+  (loopback, RFC 1918, link-local/metadata, CGNAT, ULA, 6to4, mapped IPv4… are refused) and the
+  connection goes only to vetted addresses; ≤3 redirects, each re-checked; no proxy; 8 s, 1 MB
+  page / 5 MB image. og:image and favicon are stored as encrypted media and served through signed
+  URLs, so clients never contact third-party hosts.
 
 ## WebSocket
 
