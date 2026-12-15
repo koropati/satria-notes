@@ -47,6 +47,9 @@ pub trait SessionStore: Send + Sync {
     /// Issues a reset token; any previous one for the user stops working.
     async fn issue_reset(&self, user_id: Uuid) -> Result<String, DomainError>;
     async fn consume_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError>;
+    /// Short-lived single-use ticket for opening the WebSocket (keeps JWTs out of URLs/logs).
+    async fn issue_ws_ticket(&self, user_id: Uuid) -> Result<String, DomainError>;
+    async fn consume_ws_ticket(&self, ticket: &str) -> Result<Option<Uuid>, DomainError>;
     /// `true` the first time `key` is claimed within `ttl_secs` (replay protection).
     async fn claim_once(&self, key: &str, ttl_secs: u64) -> Result<bool, DomainError>;
 }

@@ -10,9 +10,11 @@ use uuid::Uuid;
 use crate::domain::DomainError;
 use crate::domain::auth::{RateLimiter, Session, SessionStore};
 use crate::domain::entry::SearchCache;
+use crate::domain::events::{Event, EventBus};
 
 pub const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
 const RESET_TTL_SECS: u64 = 30 * 60;
+pub const WS_TICKET_TTL_SECS: u64 = 30;
 /// A rotated token replayed within this window is a lost race between tabs, not theft:
 /// reject it without revoking the family (the other tab already set the new cookie).
 const REUSE_GRACE_SECS: i64 = 10;
@@ -270,6 +272,30 @@ impl SessionStore for RedisStore {
         Ok(Some(user_id))
     }
 
+    async fn issue_ws_ticket(&self, user_id: Uuid) -> Result<String, DomainError> {
+        let ticket = new_token();
+        let mut con = self.con.clone();
+        redis::cmd("SET")
+            .arg(self.key(&format!("wst:{}", digest(&ticket))))
+            .arg(user_id.to_string())
+            .arg("EX")
+            .arg(WS_TICKET_TTL_SECS)
+            .query_async::<()>(&mut con)
+            .await
+            .map_err(redis_err)?;
+        Ok(ticket)
+    }
+
+    async fn consume_ws_ticket(&self, ticket: &str) -> Result<Option<Uuid>, DomainError> {
+        let mut con = self.con.clone();
+        let user: Option<String> = redis::cmd("GETDEL")
+            .arg(self.key(&format!("wst:{}", digest(ticket))))
+            .query_async(&mut con)
+            .await
+            .map_err(redis_err)?;
+        Ok(user.and_then(|u| u.parse().ok()))
+    }
+
     async fn claim_once(&self, key: &str, ttl_secs: u64) -> Result<bool, DomainError> {
         let mut con = self.con.clone();
         let set: Option<String> = redis::cmd("SET")
@@ -358,6 +384,21 @@ impl SearchCache for RedisStore {
         let mut con = self.con.clone();
         redis::cmd("INCR")
             .arg(self.key(&format!("sgen:{user_id}")))
+            .query_async::<()>(&mut con)
+            .await
+            .map_err(redis_err)
+    }
+}
+
+#[async_trait]
+impl EventBus for RedisStore {
+    /// One channel per user; every instance's hub pattern-subscribes to `{prefix}events:*`.
+    async fn publish(&self, user_id: Uuid, event: &Event) -> Result<(), DomainError> {
+        let payload = serde_json::to_string(event).map_err(DomainError::internal)?;
+        let mut con = self.con.clone();
+        redis::cmd("PUBLISH")
+            .arg(self.key(&format!("events:{user_id}")))
+            .arg(payload)
             .query_async::<()>(&mut con)
             .await
             .map_err(redis_err)

@@ -13,6 +13,7 @@ use crate::domain::entry::{
     Cursor, EntryContent, EntryKind, EntryRepository, EntryView, LabelRepository, ListQuery,
     SearchCache, StoredEntry, StoredLabel,
 };
+use crate::domain::events::{Actor, Event, EventBus};
 use crate::domain::{BlindIndexer, BlindToken, Cipher, DomainError};
 
 time::serde::format_description!(pub iso_date, Date, "[year]-[month]-[day]");
@@ -103,6 +104,7 @@ pub struct EntryService {
     pub cipher: Arc<dyn Cipher>,
     pub index: Arc<dyn BlindIndexer>,
     pub cache: Arc<dyn SearchCache>,
+    pub events: Arc<dyn EventBus>,
 }
 
 fn invalid(msg: impl Into<String>) -> DomainError {
@@ -278,15 +280,33 @@ impl EntryService {
         rows.into_iter().map(|s| self.open(salt, s)).collect()
     }
 
-    /// Search results may be stale after any write; a failed invalidation only costs freshness
-    /// for up to the cache TTL, so it is logged rather than failing the write.
-    async fn touched(&self, user_id: Uuid) {
-        if let Err(e) = self.cache.invalidate(user_id).await {
+    /// After every write: drop cached search results and push the delta to the user's other
+    /// tabs/devices. Neither can undo a committed write, so failures are logged, not returned.
+    async fn changed(
+        &self,
+        actor: &Actor,
+        kind: &'static str,
+        id: Option<Uuid>,
+        version: Option<i32>,
+        patch: serde_json::Value,
+    ) {
+        if let Err(e) = self.cache.invalidate(actor.user_id).await {
             tracing::warn!(error = %e, "search cache invalidation failed");
+        }
+        let event = Event {
+            kind,
+            id,
+            version,
+            origin: actor.origin.clone(),
+            patch,
+        };
+        if let Err(e) = self.events.publish(actor.user_id, &event).await {
+            tracing::warn!(error = %e, event = kind, "event publish failed");
         }
     }
 
-    pub async fn create(&self, user_id: Uuid, new: NewEntry) -> Result<EntryDto, DomainError> {
+    pub async fn create(&self, actor: &Actor, new: NewEntry) -> Result<EntryDto, DomainError> {
+        let user_id = actor.user_id;
         let salt = self.salt(user_id).await?;
         let now = OffsetDateTime::now_utc();
         let mut content = new.content;
@@ -311,11 +331,21 @@ impl EntryService {
         self.entries
             .insert(&self.seal(&salt, user_id, &dto)?, &tokens)
             .await?;
-        self.touched(user_id).await;
-        if new.label_ids.is_empty() {
-            return Ok(dto);
-        }
-        self.set_labels(user_id, dto.id, new.label_ids).await
+        let dto = if new.label_ids.is_empty() {
+            dto
+        } else {
+            self.apply_labels(user_id, dto.id, new.label_ids).await?
+        };
+        let patch = serde_json::json!({ "kind": dto.kind });
+        self.changed(
+            actor,
+            "entry.created",
+            Some(dto.id),
+            Some(dto.version),
+            patch,
+        )
+        .await;
+        Ok(dto)
     }
 
     pub async fn get(&self, user_id: Uuid, id: Uuid) -> Result<EntryDto, DomainError> {
@@ -408,10 +438,7 @@ impl EntryService {
             let tokens = (after != before).then(|| self.index.document_tokens(&salt, &after));
             let sealed = self.seal(&salt, user_id, &dto)?;
             match self.entries.update(&sealed, tokens.as_deref()).await? {
-                Some(saved) => {
-                    self.touched(user_id).await;
-                    return self.open(&salt, saved);
-                }
+                Some(saved) => return self.open(&salt, saved),
                 None if expected.is_none() => continue,
                 None => return Err(DomainError::Conflict(CONFLICT)),
             }
@@ -421,7 +448,7 @@ impl EntryService {
 
     pub async fn update(
         &self,
-        user_id: Uuid,
+        actor: &Actor,
         id: Uuid,
         patch: EntryPatch,
     ) -> Result<EntryDto, DomainError> {
@@ -432,54 +459,86 @@ impl EntryService {
                 "version is required when editing title, content or date",
             ));
         }
-        self.mutate(user_id, id, patch.version, |e| {
-            if let Some(t) = &patch.title {
-                e.title = t.trim().to_owned();
-            }
-            if let Some(c) = &patch.content {
-                e.content = c.clone();
-                e.content.mood = e.content.mood.take().filter(|m| !m.trim().is_empty());
-            }
-            if let Some(c) = &patch.color {
-                e.color = (!c.is_empty()).then(|| c.clone());
-            }
-            if let Some(p) = patch.pinned {
-                e.pinned = p;
-            }
-            if let Some(a) = patch.archived {
-                e.archived = a;
-            }
-            if patch.entry_date.is_some() {
-                e.entry_date = patch.entry_date;
-            }
-            if e.trashed_at.is_some() {
-                return Err(invalid("restore the entry from trash before editing it"));
-            }
-            Ok(())
-        })
-        .await
+        let dto = self
+            .mutate(actor.user_id, id, patch.version, |e| {
+                if let Some(t) = &patch.title {
+                    e.title = t.trim().to_owned();
+                }
+                if let Some(c) = &patch.content {
+                    e.content = c.clone();
+                    e.content.mood = e.content.mood.take().filter(|m| !m.trim().is_empty());
+                }
+                if let Some(c) = &patch.color {
+                    e.color = (!c.is_empty()).then(|| c.clone());
+                }
+                if let Some(p) = patch.pinned {
+                    e.pinned = p;
+                }
+                if let Some(a) = patch.archived {
+                    e.archived = a;
+                }
+                if patch.entry_date.is_some() {
+                    e.entry_date = patch.entry_date;
+                }
+                if e.trashed_at.is_some() {
+                    return Err(invalid("restore the entry from trash before editing it"));
+                }
+                Ok(())
+            })
+            .await?;
+        let delta = serde_json::json!({
+            "pinned": dto.pinned,
+            "archived": dto.archived,
+            "color": dto.color,
+            "entry_date": dto.entry_date.map(|d| d.to_string()),
+            "content_changed": edits_content,
+        });
+        self.changed(actor, "entry.updated", Some(id), Some(dto.version), delta)
+            .await;
+        Ok(dto)
     }
 
-    pub async fn trash(&self, user_id: Uuid, id: Uuid) -> Result<EntryDto, DomainError> {
-        self.mutate(user_id, id, None, |e| {
-            if e.trashed_at.is_none() {
-                e.trashed_at = Some(OffsetDateTime::now_utc());
-                e.pinned = false;
-            }
-            Ok(())
-        })
-        .await
+    pub async fn trash(&self, actor: &Actor, id: Uuid) -> Result<EntryDto, DomainError> {
+        let dto = self
+            .mutate(actor.user_id, id, None, |e| {
+                if e.trashed_at.is_none() {
+                    e.trashed_at = Some(OffsetDateTime::now_utc());
+                    e.pinned = false;
+                }
+                Ok(())
+            })
+            .await?;
+        self.changed(
+            actor,
+            "entry.trashed",
+            Some(id),
+            Some(dto.version),
+            serde_json::Value::Null,
+        )
+        .await;
+        Ok(dto)
     }
 
-    pub async fn restore(&self, user_id: Uuid, id: Uuid) -> Result<EntryDto, DomainError> {
-        self.mutate(user_id, id, None, |e| {
-            e.trashed_at = None;
-            Ok(())
-        })
-        .await
+    pub async fn restore(&self, actor: &Actor, id: Uuid) -> Result<EntryDto, DomainError> {
+        let dto = self
+            .mutate(actor.user_id, id, None, |e| {
+                e.trashed_at = None;
+                Ok(())
+            })
+            .await?;
+        self.changed(
+            actor,
+            "entry.restored",
+            Some(id),
+            Some(dto.version),
+            serde_json::Value::Null,
+        )
+        .await;
+        Ok(dto)
     }
 
-    pub async fn purge(&self, user_id: Uuid, id: Uuid) -> Result<(), DomainError> {
+    pub async fn purge(&self, actor: &Actor, id: Uuid) -> Result<(), DomainError> {
+        let user_id = actor.user_id;
         let stored = self
             .entries
             .get(user_id, id)
@@ -491,41 +550,80 @@ impl EntryService {
             ));
         }
         self.entries.delete(user_id, id).await?;
-        self.touched(user_id).await;
+        self.changed(
+            actor,
+            "entry.purged",
+            Some(id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await;
         Ok(())
     }
 
-    pub async fn empty_trash(&self, user_id: Uuid) -> Result<Vec<Uuid>, DomainError> {
-        let ids = self.entries.empty_trash(user_id).await?;
-        self.touched(user_id).await;
+    pub async fn empty_trash(&self, actor: &Actor) -> Result<Vec<Uuid>, DomainError> {
+        let ids = self.entries.empty_trash(actor.user_id).await?;
+        let patch = serde_json::json!({ "ids": ids });
+        self.changed(actor, "trash.emptied", None, None, patch)
+            .await;
         Ok(ids)
     }
 
     /// `checked = None` flips the current state.
     pub async fn toggle_item(
         &self,
-        user_id: Uuid,
+        actor: &Actor,
         id: Uuid,
         item_id: Uuid,
         checked: Option<bool>,
     ) -> Result<EntryDto, DomainError> {
-        self.mutate(user_id, id, None, |e| {
-            if e.trashed_at.is_some() {
-                return Err(invalid("restore the entry from trash before editing it"));
-            }
-            let item = e
-                .content
-                .items
-                .iter_mut()
-                .find(|i| i.id == item_id)
-                .ok_or(DomainError::NotFound)?;
-            item.checked = checked.unwrap_or(!item.checked);
-            Ok(())
-        })
-        .await
+        let dto = self
+            .mutate(actor.user_id, id, None, |e| {
+                if e.trashed_at.is_some() {
+                    return Err(invalid("restore the entry from trash before editing it"));
+                }
+                let item = e
+                    .content
+                    .items
+                    .iter_mut()
+                    .find(|i| i.id == item_id)
+                    .ok_or(DomainError::NotFound)?;
+                item.checked = checked.unwrap_or(!item.checked);
+                Ok(())
+            })
+            .await?;
+        let checked = dto
+            .content
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.checked);
+        let patch = serde_json::json!({ "item_id": item_id, "checked": checked });
+        self.changed(
+            actor,
+            "checklist.toggled",
+            Some(id),
+            Some(dto.version),
+            patch,
+        )
+        .await;
+        Ok(dto)
     }
 
     pub async fn set_labels(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+        label_ids: Vec<Uuid>,
+    ) -> Result<EntryDto, DomainError> {
+        let dto = self.apply_labels(actor.user_id, id, label_ids).await?;
+        let patch = serde_json::json!({ "label_ids": dto.label_ids });
+        self.changed(actor, "entry.updated", Some(id), Some(dto.version), patch)
+            .await;
+        Ok(dto)
+    }
+
+    async fn apply_labels(
         &self,
         user_id: Uuid,
         id: Uuid,
@@ -543,7 +641,6 @@ impl EntryService {
             .await?
             .ok_or(DomainError::NotFound)?;
         self.entries.set_labels(user_id, id, &label_ids).await?;
-        self.touched(user_id).await;
         self.get(user_id, id).await
     }
 
@@ -605,7 +702,8 @@ impl EntryService {
             .collect()
     }
 
-    pub async fn create_label(&self, user_id: Uuid, name: &str) -> Result<LabelDto, DomainError> {
+    pub async fn create_label(&self, actor: &Actor, name: &str) -> Result<LabelDto, DomainError> {
+        let user_id = actor.user_id;
         let name = clean_label(name)?;
         let salt = self.salt(user_id).await?;
         let id = Uuid::now_v7();
@@ -620,15 +718,24 @@ impl EntryService {
                 created_at: OffsetDateTime::now_utc(),
             })
             .await?;
+        self.changed(
+            actor,
+            "labels.changed",
+            Some(id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await;
         Ok(LabelDto { id, name })
     }
 
     pub async fn rename_label(
         &self,
-        user_id: Uuid,
+        actor: &Actor,
         id: Uuid,
         name: &str,
     ) -> Result<LabelDto, DomainError> {
+        let user_id = actor.user_id;
         let name = clean_label(name)?;
         let salt = self.salt(user_id).await?;
         let enc = self
@@ -641,14 +748,29 @@ impl EntryService {
         {
             return Err(DomainError::NotFound);
         }
+        self.changed(
+            actor,
+            "labels.changed",
+            Some(id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await;
         Ok(LabelDto { id, name })
     }
 
-    pub async fn delete_label(&self, user_id: Uuid, id: Uuid) -> Result<(), DomainError> {
-        if !self.labels.delete(user_id, id).await? {
+    pub async fn delete_label(&self, actor: &Actor, id: Uuid) -> Result<(), DomainError> {
+        if !self.labels.delete(actor.user_id, id).await? {
             return Err(DomainError::NotFound);
         }
-        self.touched(user_id).await;
+        self.changed(
+            actor,
+            "labels.changed",
+            Some(id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await;
         Ok(())
     }
 }

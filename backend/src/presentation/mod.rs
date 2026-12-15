@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod entries;
 pub mod error;
+pub mod ws;
 
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use tower_http::trace::TraceLayer;
 use crate::application::auth::AuthService;
 use crate::application::entries::EntryService;
 use crate::domain::auth::RateLimiter;
+use crate::infrastructure::realtime::Hub;
 use crate::infrastructure::redis_store::RedisStore;
 use auth::AdminUser;
 use error::ApiError;
@@ -22,6 +24,7 @@ pub struct AppState {
     pub redis: RedisStore,
     pub auth: Arc<AuthService>,
     pub entries: Arc<EntryService>,
+    pub hub: Arc<Hub>,
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
     pub secure_cookies: bool,
@@ -62,11 +65,13 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(entries::rename_label).delete(entries::delete_label),
         )
         .route("/search", get(entries::search))
+        .route("/ws/ticket", post(ws::ticket))
         .route("/admin/metrics", get(admin_metrics));
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
+        .route("/ws", get(ws::connect))
         .nest("/api/v1", api)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

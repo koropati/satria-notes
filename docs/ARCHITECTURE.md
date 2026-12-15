@@ -94,13 +94,26 @@ GET  /healthz   /readyz
 
 ## WebSocket
 
+- `POST /api/v1/ws/ticket` (Bearer) → single-use ticket valid 30 s → `GET /ws?ticket=…`.
+  The JWT never appears in a URL.
 - Client → server: `{"type":"ping"}` only; all writes go through REST.
-- Server → client:
-  `{"type":"entry.created|entry.updated|entry.trashed|entry.restored|entry.purged|checklist.toggled|label.changed|media.added|link.ready","id","version","origin","patch"}`.
-  `patch` carries only non-sensitive fields (pinned, archived, color, item_id, checked); for
-  content changes the client refetches the entry. A tab ignores events whose `origin` is its own
-  `X-Client-Id`.
-- Each instance: one `PSUBSCRIBE events:*`, fan-out to local per-user `broadcast` channels.
+- Server → client: `hello`, `pong`, `resync` (events may have been missed: refetch), and events
+  `{"type","id","version","origin","patch"}`:
+
+  | type | patch |
+  |---|---|
+  | `entry.created` | `{kind}` |
+  | `entry.updated` | `{pinned, archived, color, entry_date, content_changed}` or `{label_ids}` |
+  | `entry.trashed` / `entry.restored` / `entry.purged` | — |
+  | `checklist.toggled` | `{item_id, checked}` |
+  | `trash.emptied` | `{ids}` |
+  | `labels.changed` | — (refetch labels) |
+
+  Patches never contain titles, bodies or label names: when `content_changed` is true the client
+  refetches the entry. A tab ignores events whose `origin` equals the `X-Client-Id` it sends.
+- Each instance: one `PSUBSCRIBE {prefix}events:*`, fan-out to local per-user `broadcast`
+  channels (64-event buffer; a slower socket gets `resync`). Redis reconnects trigger `resync`.
+- Every 30 s the server pings and closes sockets whose sessions were revoked after they opened.
 
 ## Deployment
 
