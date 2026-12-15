@@ -237,7 +237,7 @@ async fn rbac_admin_routes(db: PgPool) {
     );
     let m = t.get_auth("/api/v1/admin/metrics", admin_token).await;
     assert_eq!(m.status, 200);
-    assert_eq!(m.body["users_total"], 2);
+    assert_eq!(m.body["users"]["total"], 2);
 }
 
 #[sqlx::test]

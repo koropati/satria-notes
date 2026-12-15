@@ -83,6 +83,8 @@ GET  search?q=&kind=
 POST ws/ticket   GET /ws?ticket=
 GET  admin/users?q=&role=&status=&cursor=   PATCH|DELETE admin/users/{id}
 POST admin/users/{id}/reset-password        GET admin/metrics
+     (admins cannot target themselves; role/status changes and deletion revoke the target's
+      sessions at once; the last active admin is protected with row locks, race-safe)
 GET  /healthz   /readyz
 ```
 

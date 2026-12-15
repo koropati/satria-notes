@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
+use application::admin::AdminService;
 use application::auth::AuthService;
 use application::entries::EntryService;
 use application::media::MediaService;
@@ -16,8 +17,8 @@ use config::Config;
 use domain::auth::Mailer;
 use infrastructure::crypto::{HmacBlindIndexer, KeyDeriver, XChaChaCipher};
 use infrastructure::{
-    captcha, jwt, link_fetcher, mailer, media_store, password, pg_entries, pg_media, pg_users,
-    realtime, redis_store,
+    captcha, jwt, link_fetcher, mailer, media_store, password, pg_admin, pg_entries, pg_media,
+    pg_users, realtime, redis_store,
 };
 use presentation::AppState;
 
@@ -76,11 +77,18 @@ pub async fn wire(
         public_url: config.public_url.clone(),
         allow_registration: config.allow_registration,
     };
+    let auth = Arc::new(auth);
+    let admin = AdminService {
+        users: Arc::new(pg_admin::PgUserAdminRepository(db.clone())),
+        sessions: Arc::new(redis.clone()),
+        auth: auth.clone(),
+    };
     Ok(AppState {
         db,
         limiter: Arc::new(redis.clone()),
         redis,
-        auth: Arc::new(auth),
+        auth,
+        admin: Arc::new(admin),
         entries: Arc::new(entries),
         media: Arc::new(media),
         hub,

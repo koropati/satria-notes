@@ -1,4 +1,5 @@
 //! Pure business types and the ports the application layer depends on. No framework code here.
+pub mod admin;
 pub mod auth;
 pub mod entry;
 mod error;
