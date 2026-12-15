@@ -391,6 +391,12 @@ mod tests {
         async fn consume_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError> {
             Ok(self.resets.lock().unwrap().remove(token))
         }
+        async fn issue_ws_ticket(&self, _: Uuid) -> Result<String, DomainError> {
+            Ok("ticket".into())
+        }
+        async fn consume_ws_ticket(&self, _: &str) -> Result<Option<Uuid>, DomainError> {
+            Ok(None)
+        }
         async fn claim_once(&self, key: &str, _: u64) -> Result<bool, DomainError> {
             let mut c = self.claimed.lock().unwrap();
             if c.iter().any(|k| k == key) {

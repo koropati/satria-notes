@@ -5,4 +5,5 @@ pub mod mailer;
 pub mod password;
 pub mod pg_entries;
 pub mod pg_users;
+pub mod realtime;
 pub mod redis_store;

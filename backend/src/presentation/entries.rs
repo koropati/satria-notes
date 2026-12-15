@@ -11,6 +11,7 @@ use super::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::application::entries::{EntryDto, EntryPatch, LabelDto, NewEntry, Page, iso_date};
 use crate::domain::DomainError;
 use crate::domain::entry::{EntryKind, EntryView};
+use crate::domain::events::Actor;
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -56,12 +57,12 @@ pub async fn list(
 
 pub async fn create(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiJson(new): ApiJson<NewEntry>,
 ) -> ApiResult<impl IntoResponse> {
     Ok((
         StatusCode::CREATED,
-        Json(s.entries.create(user.id, new).await?),
+        Json(s.entries.create(&actor, new).await?),
     ))
 }
 
@@ -91,44 +92,44 @@ pub async fn get(
 
 pub async fn update(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(patch): ApiJson<EntryPatch>,
 ) -> ApiResult<Json<EntryDto>> {
-    Ok(Json(s.entries.update(user.id, id, patch).await?))
+    Ok(Json(s.entries.update(&actor, id, patch).await?))
 }
 
 /// `DELETE /entries/{id}` moves to trash (restorable); `/purge` deletes for good.
 pub async fn trash(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<EntryDto>> {
-    Ok(Json(s.entries.trash(user.id, id).await?))
+    Ok(Json(s.entries.trash(&actor, id).await?))
 }
 
 pub async fn restore(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<EntryDto>> {
-    Ok(Json(s.entries.restore(user.id, id).await?))
+    Ok(Json(s.entries.restore(&actor, id).await?))
 }
 
 pub async fn purge(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<StatusCode> {
-    s.entries.purge(user.id, id).await?;
+    s.entries.purge(&actor, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn empty_trash(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let ids = s.entries.empty_trash(user.id).await?;
+    let ids = s.entries.empty_trash(&actor).await?;
     Ok(Json(serde_json::json!({ "deleted": ids.len() })))
 }
 
@@ -139,13 +140,13 @@ pub struct ToggleBody {
 
 pub async fn toggle_item(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath((id, item_id)): ApiPath<(Uuid, Uuid)>,
     body: Option<Json<ToggleBody>>,
 ) -> ApiResult<Json<EntryDto>> {
     let checked = body.and_then(|b| b.0.checked);
     Ok(Json(
-        s.entries.toggle_item(user.id, id, item_id, checked).await?,
+        s.entries.toggle_item(&actor, id, item_id, checked).await?,
     ))
 }
 
@@ -156,11 +157,11 @@ pub struct LabelsBody {
 
 pub async fn set_labels(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(b): ApiJson<LabelsBody>,
 ) -> ApiResult<Json<EntryDto>> {
-    Ok(Json(s.entries.set_labels(user.id, id, b.label_ids).await?))
+    Ok(Json(s.entries.set_labels(&actor, id, b.label_ids).await?))
 }
 
 #[derive(Deserialize)]
@@ -195,29 +196,29 @@ pub struct LabelBody {
 
 pub async fn create_label(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiJson(b): ApiJson<LabelBody>,
 ) -> ApiResult<impl IntoResponse> {
     Ok((
         StatusCode::CREATED,
-        Json(s.entries.create_label(user.id, &b.name).await?),
+        Json(s.entries.create_label(&actor, &b.name).await?),
     ))
 }
 
 pub async fn rename_label(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(b): ApiJson<LabelBody>,
 ) -> ApiResult<Json<LabelDto>> {
-    Ok(Json(s.entries.rename_label(user.id, id, &b.name).await?))
+    Ok(Json(s.entries.rename_label(&actor, id, &b.name).await?))
 }
 
 pub async fn delete_label(
     State(s): State<AppState>,
-    user: AuthUser,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<StatusCode> {
-    s.entries.delete_label(user.id, id).await?;
+    s.entries.delete_label(&actor, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

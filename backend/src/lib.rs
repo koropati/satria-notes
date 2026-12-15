@@ -14,7 +14,7 @@ use application::entries::EntryService;
 use config::Config;
 use domain::auth::Mailer;
 use infrastructure::crypto::{HmacBlindIndexer, KeyDeriver, XChaChaCipher};
-use infrastructure::{captcha, jwt, mailer, password, pg_entries, pg_users, redis_store};
+use infrastructure::{captcha, jwt, mailer, password, pg_entries, pg_users, realtime, redis_store};
 use presentation::AppState;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -45,7 +45,9 @@ pub async fn wire(
         cipher: Arc::new(XChaChaCipher(keys.clone())),
         index: Arc::new(HmacBlindIndexer(keys)),
         cache: Arc::new(redis.clone()),
+        events: Arc::new(redis.clone()),
     };
+    let hub = realtime::Hub::start(&config.redis_url, format!("{redis_prefix}events:"))?;
     let auth = AuthService {
         users,
         hasher: Arc::new(password::Argon2Hasher::new(4)?),
@@ -62,6 +64,7 @@ pub async fn wire(
         redis,
         auth: Arc::new(auth),
         entries: Arc::new(entries),
+        hub,
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),
     })

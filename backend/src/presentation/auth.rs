@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::AppState;
 use super::error::{ApiError, ApiJson};
 use crate::application::auth::{AuthTokens, UserView};
+use crate::domain::events::Actor;
 use crate::domain::{DomainError, Role};
 use crate::infrastructure::redis_store::REFRESH_TTL_SECS;
 
@@ -305,4 +306,27 @@ pub async fn me(
     user: AuthUser,
 ) -> Result<axum::Json<UserView>, ApiError> {
     Ok(axum::Json(state.auth.me(user.id).await?))
+}
+
+/// Authenticated writer plus the client id (`X-Client-Id`) used to tag real-time events.
+impl FromRequestParts<AppState> for Actor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        let origin = parts
+            .headers
+            .get("x-client-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| {
+                (1..=64).contains(&v.len())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(str::to_owned);
+        Ok(Actor {
+            user_id: user.id,
+            origin,
+        })
+    }
 }

@@ -7,7 +7,8 @@ an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA fron
 > **Status: early development.** Done so far: schema/migrations, field encryption, blind-index
 > search, authentication (register/login, refresh rotation, CAPTCHA, password reset, admin
 > seeding, rate limits, RBAC), and the notes/diary API (encrypted CRUD, checklists, labels,
-> archive/trash, keyset pagination, encrypted search). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+> archive/trash, keyset pagination, encrypted search), and real-time sync over WebSocket + Redis
+> Pub/Sub. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Running with Podman or Docker
 

@@ -465,7 +465,11 @@ async fn search_latency(db: PgPool) {
             json!({"kind": "note", "title": format!("judul {i}"), "content": {"text": text}}),
         )
         .unwrap();
-        t.state.entries.create(uid, new).await.unwrap();
+        t.state
+            .entries
+            .create(&notes_server::domain::events::Actor::user(uid), new)
+            .await
+            .unwrap();
     }
     let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
     for label in ["uncached", "cached"] {

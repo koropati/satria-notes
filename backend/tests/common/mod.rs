@@ -52,8 +52,12 @@ pub fn test_config() -> Config {
 }
 
 pub async fn app(db: PgPool) -> TestApp {
+    app_with_prefix(db, format!("test:{}:", uuid::Uuid::now_v7())).await
+}
+
+/// Two `TestApp`s sharing a prefix behave like two server instances behind one Redis.
+pub async fn app_with_prefix(db: PgPool, prefix: String) -> TestApp {
     let outbox = Arc::new(Outbox::default());
-    let prefix = format!("test:{}:", uuid::Uuid::now_v7());
     let state = notes_server::wire(&test_config(), db, &prefix, Some(outbox.clone()))
         .await
         .unwrap();
