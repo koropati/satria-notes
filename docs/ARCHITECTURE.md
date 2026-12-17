@@ -127,6 +127,24 @@ GET  /healthz   /readyz
   channels (64-event buffer; a slower socket gets `resync`). Redis reconnects trigger `resync`.
 - Every 30 s the server pings and closes sockets whose sessions were revoked after they opened.
 
+## Frontend (`frontend/`)
+
+Vue 3 + Vite + TypeScript + Tailwind, installable PWA (app shell cached; notes never cached by
+the service worker). Same Clean Architecture split as the backend:
+
+| Layer | Contains |
+|---|---|
+| `domain/` | API types, feed membership/order, checklist & format rules (pure, unit-tested) |
+| `application/` | ports (`AuthGateway`, `EntryRepository`, `LabelRepository`, `RealtimeChannel`, …), DI container, Pinia stores as use cases |
+| `infrastructure/` | `HttpClient` (access token in memory, refresh cookie, single-flight refresh serialized across tabs with Web Locks), REST adapters, WebSocket channel (ticket, backoff, resync) |
+| `presentation/` | router + guards, shell (sidebar / mobile bottom nav), views, components |
+
+- Entries live in one normalized map; every feed is a filter + sort of it, so optimistic edits
+  and realtime events update all views at once. Failed writes roll back; a 409 on a content edit
+  re-applies the edit on the latest version and tells the user.
+- Served by the backend from `STATIC_DIR` with SPA fallback, strict CSP (`script-src 'self'`),
+  immutable caching for hashed assets, br/gzip.
+
 ## Deployment
 
 Release published → GitHub Actions builds `ghcr.io/koropati/satria-notes:<tag>` and moves the

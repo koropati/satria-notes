@@ -1,15 +1,17 @@
 # Satria Notes
 
 Self-hosted notes & personal diary with at-rest encryption, real-time sync across devices, and
-an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, React PWA frontend
+an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, Vue 3 PWA frontend
 (Tauri v2 for desktop/mobile).
 
 > **Status: early development.** Done so far: schema/migrations, field encryption, blind-index
 > search, authentication (register/login, refresh rotation, CAPTCHA, password reset, admin
 > seeding, rate limits, RBAC), and the notes/diary API (encrypted CRUD, checklists, labels,
 > archive/trash, keyset pagination, encrypted search), real-time sync over WebSocket + Redis
-> Pub/Sub, encrypted photo uploads + SSRF-safe link previews, and the admin API (user management +
-> metrics). Next: the React/Tauri frontend. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+> Pub/Sub, encrypted photo uploads + SSRF-safe link previews, the admin API, and the Vue PWA for notes
+> (auth, grid/list, checklists, Markdown, labels, archive/trash, Ctrl/⌘+K search, live sync).
+> Next: diary timeline/calendar, media & link cards in the editor, admin UI, Tauri.
+> See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Running with Podman or Docker
 
@@ -39,6 +41,24 @@ cargo test -- --ignored --nocapture         # search latency check + real link p
 cargo clippy --all-targets -- -D warnings
 cargo run
 ```
+
+### Frontend (Vue 3 + Vite + TypeScript + Tailwind, PWA)
+
+```sh
+cd frontend
+npm ci
+npm run dev        # http://localhost:5173, proxies /api and /ws to the backend on :8080
+npm test           # vitest: domain rules, HTTP client, stores
+npm run typecheck
+npm run build      # dist/ — served by the backend when STATIC_DIR points at it
+```
+
+Layers mirror the backend: `domain/` (pure types and rules), `application/` (ports + Pinia
+stores = use cases), `infrastructure/` (HTTP, WebSocket, storage adapters), `presentation/`
+(router, views, components). `main.ts` is the only place adapters are chosen.
+
+On iPhone/iPad, open the site in Safari → Share → **Add to Home Screen** to install it as an app
+(no App Store needed). Android/desktop Chrome offers **Install** directly.
 
 ## Contributing
 

@@ -48,6 +48,7 @@ pub fn test_config() -> Config {
         allow_registration: true,
         admin_seed: None,
         smtp: None,
+        static_dir: None,
         media_dir: std::env::temp_dir()
             .join(format!("notes-media-{}", uuid::Uuid::now_v7()))
             .to_string_lossy()

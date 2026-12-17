@@ -32,6 +32,8 @@ pub struct Config {
     pub smtp: Option<SmtpSettings>,
     /// Encrypted uploads live here (a volume in containers).
     pub media_dir: String,
+    /// Built frontend (`frontend/dist`); unset = API only.
+    pub static_dir: Option<std::path::PathBuf>,
 }
 
 fn opt(name: &'static str) -> Option<String> {
@@ -136,6 +138,7 @@ impl Config {
             admin_seed,
             smtp: smtp_from_env()?,
             media_dir: opt("MEDIA_DIR").unwrap_or_else(|| "./data/media".into()),
+            static_dir: opt("STATIC_DIR").map(Into::into),
         })
     }
 }
