@@ -3,20 +3,29 @@ import { computed, ref } from 'vue'
 
 import type { User } from '@/domain/types'
 import { useServices } from '../container'
+import type { AuthResult } from '../ports'
 
-type Status = 'unknown' | 'anonymous' | 'authenticated'
+/** `locked`: signed in, but this device has no content key yet (needs the password). */
+type Status = 'unknown' | 'anonymous' | 'locked' | 'authenticated'
 
 export const useSessionStore = defineStore('session', () => {
   const { auth } = useServices()
   const user = ref<User | null>(null)
   const status = ref<Status>('unknown')
+  /** Shown once after sign-up / first key setup / reset-without-recovery; never persisted. */
+  const recoveryKey = ref<string | null>(null)
   let restoring: Promise<void> | null = null
 
   const isAdmin = computed(() => user.value?.role === 'admin')
 
-  function set(u: User | null) {
+  function set(u: User | null, locked = false) {
     user.value = u
-    status.value = u ? 'authenticated' : 'anonymous'
+    status.value = !u ? 'anonymous' : locked ? 'locked' : 'authenticated'
+  }
+
+  function accept(r: AuthResult) {
+    set(r.user)
+    recoveryKey.value = r.recoveryKey ?? null
   }
 
   auth.onExpired(() => set(null))
@@ -25,37 +34,50 @@ export const useSessionStore = defineStore('session', () => {
   function restore(): Promise<void> {
     restoring ??= auth
       .restore()
-      .then(set)
+      .then((s) => set(s?.user ?? null, s?.locked))
       .catch(() => set(null))
     return restoring
   }
 
   async function login(email: string, password: string, captcha: string) {
-    set(await auth.login(email, password, captcha))
+    accept(await auth.login(email, password, captcha))
   }
 
   async function register(name: string, email: string, password: string, captcha: string) {
-    set(await auth.register(name, email, password, captcha))
+    accept(await auth.register(name, email, password, captcha))
+  }
+
+  async function unlock(password: string) {
+    await auth.unlock(password)
+    if (user.value) status.value = 'authenticated'
   }
 
   async function logout() {
     try {
       await auth.logout()
     } finally {
+      recoveryKey.value = null
       set(null)
     }
+  }
+
+  async function resetPassword(token: string, password: string, recovery: string | null) {
+    return auth.resetPassword(token, password, recovery)
   }
 
   return {
     user,
     status,
     isAdmin,
+    recoveryKey,
     restore,
     login,
     register,
+    unlock,
     logout,
+    resetPassword,
+    acknowledgeRecoveryKey: () => (recoveryKey.value = null),
     forgotPassword: auth.forgotPassword.bind(auth),
-    resetPassword: auth.resetPassword.bind(auth),
     captchaUrl: auth.captchaUrl,
   }
 })

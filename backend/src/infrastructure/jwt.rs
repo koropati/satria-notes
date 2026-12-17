@@ -79,7 +79,8 @@ mod tests {
             password_hash: String::new(),
             role: Role::Admin,
             status: UserStatus::Active,
-            key_salt: vec![],
+            kdf: crate::domain::KdfParams::with_salt(vec![0; 16]),
+            keys: None,
             created_at: OffsetDateTime::now_utc(),
             last_login_at: None,
         }

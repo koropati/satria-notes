@@ -8,7 +8,10 @@ use uuid::Uuid;
 use super::AppState;
 use super::auth::AuthUser;
 use super::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::application::entries::{EntryDto, EntryPatch, LabelDto, NewEntry, Page, iso_date};
+use crate::application::b64;
+use crate::application::entries::{
+    EntryDto, EntryPatch, LabelDto, LabelInput, NewEntry, Page, iso_date,
+};
 use crate::domain::DomainError;
 use crate::domain::entry::{EntryKind, EntryView};
 use crate::domain::events::Actor;
@@ -133,23 +136,6 @@ pub async fn empty_trash(
     Ok(Json(serde_json::json!({ "deleted": ids.len() })))
 }
 
-#[derive(Deserialize, Default)]
-pub struct ToggleBody {
-    checked: Option<bool>,
-}
-
-pub async fn toggle_item(
-    State(s): State<AppState>,
-    actor: Actor,
-    ApiPath((id, item_id)): ApiPath<(Uuid, Uuid)>,
-    body: Option<Json<ToggleBody>>,
-) -> ApiResult<Json<EntryDto>> {
-    let checked = body.and_then(|b| b.0.checked);
-    Ok(Json(
-        s.entries.toggle_item(&actor, id, item_id, checked).await?,
-    ))
-}
-
 #[derive(Deserialize)]
 pub struct LabelsBody {
     label_ids: Vec<Uuid>,
@@ -165,19 +151,21 @@ pub async fn set_labels(
 }
 
 #[derive(Deserialize)]
-pub struct SearchParams {
-    q: String,
+pub struct SearchBody {
+    /// Client-computed HMAC tokens of the query words.
+    #[serde(deserialize_with = "b64::list::deserialize")]
+    tokens: Vec<Vec<u8>>,
     kind: Option<String>,
 }
 
 pub async fn search(
     State(s): State<AppState>,
     user: AuthUser,
-    ApiQuery(p): ApiQuery<SearchParams>,
+    ApiJson(b): ApiJson<SearchBody>,
 ) -> ApiResult<Json<Vec<EntryDto>>> {
     Ok(Json(
         s.entries
-            .search(user.id, &p.q, kind(p.kind.as_deref())?)
+            .search(user.id, b.tokens, kind(b.kind.as_deref())?)
             .await?,
     ))
 }
@@ -190,18 +178,21 @@ pub async fn list_labels(
 }
 
 #[derive(Deserialize)]
-pub struct LabelBody {
-    name: String,
+pub struct NewLabelBody {
+    /// Chosen by the client: it is part of the label name's associated data.
+    id: Uuid,
+    #[serde(flatten)]
+    label: LabelInput,
 }
 
 pub async fn create_label(
     State(s): State<AppState>,
     actor: Actor,
-    ApiJson(b): ApiJson<LabelBody>,
+    ApiJson(b): ApiJson<NewLabelBody>,
 ) -> ApiResult<impl IntoResponse> {
     Ok((
         StatusCode::CREATED,
-        Json(s.entries.create_label(&actor, &b.name).await?),
+        Json(s.entries.create_label(&actor, b.id, b.label).await?),
     ))
 }
 
@@ -209,9 +200,9 @@ pub async fn rename_label(
     State(s): State<AppState>,
     actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
-    ApiJson(b): ApiJson<LabelBody>,
+    ApiJson(b): ApiJson<LabelInput>,
 ) -> ApiResult<Json<LabelDto>> {
-    Ok(Json(s.entries.rename_label(&actor, id, &b.name).await?))
+    Ok(Json(s.entries.rename_label(&actor, id, b).await?))
 }
 
 pub async fn delete_label(

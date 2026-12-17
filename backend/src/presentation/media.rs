@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use super::AppState;
 use super::auth::AuthUser;
-use super::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::application::media::{LinkDto, MAX_UPLOAD_BYTES, MediaDto, Variant};
+use super::error::{ApiError, ApiJson, ApiPath};
+use crate::application::b64;
+use crate::application::media::{LinkPreview, MAX_UPLOAD_BYTES, MediaDto, Upload, Variant};
 use crate::domain::DomainError;
 use crate::domain::events::Actor;
 
@@ -18,7 +19,8 @@ fn bad(msg: &str) -> ApiError {
     DomainError::Validation(msg.into()).into()
 }
 
-/// `multipart/form-data`: `entry_id`, `file`, optional `caption`.
+/// `multipart/form-data` with client-encrypted parts: `id`, `entry_id`, `mime`, `width`,
+/// `height`, `original`, `thumb`, optional `caption_enc`.
 pub async fn upload(
     State(s): State<AppState>,
     actor: Actor,
@@ -27,33 +29,56 @@ pub async fn upload(
     s.limiter
         .hit(&format!("upload:{}", actor.user_id), 200, 3600)
         .await?;
-    let (mut entry_id, mut caption, mut file) = (None, None, None);
+    let (mut id, mut entry_id, mut mime, mut width, mut height) = (None, None, None, None, None);
+    let (mut caption_enc, mut original, mut thumb) = (None, None, None);
     while let Some(field) = form.next_field().await.map_err(|e| bad(&e.body_text()))? {
-        match field.name() {
-            Some("entry_id") => {
-                let text = field.text().await.map_err(|e| bad(&e.body_text()))?;
+        let name = field.name().unwrap_or_default().to_owned();
+        let bytes = field.bytes().await.map_err(|e| bad(&e.body_text()))?;
+        let text = || String::from_utf8(bytes.to_vec()).map_err(|_| bad("field is not text"));
+        match name.as_str() {
+            "id" => {
+                id = Some(
+                    text()?
+                        .trim()
+                        .parse::<Uuid>()
+                        .map_err(|_| bad("id is not a UUID"))?,
+                )
+            }
+            "entry_id" => {
                 entry_id = Some(
-                    text.trim()
+                    text()?
+                        .trim()
                         .parse::<Uuid>()
                         .map_err(|_| bad("entry_id is not a UUID"))?,
-                );
+                )
             }
-            Some("caption") => caption = Some(field.text().await.map_err(|e| bad(&e.body_text()))?),
-            Some("file") => {
-                let bytes = field.bytes().await.map_err(|e| bad(&e.body_text()))?;
+            "mime" => mime = Some(text()?.trim().to_owned()),
+            "width" => width = text()?.trim().parse::<i32>().ok(),
+            "height" => height = text()?.trim().parse::<i32>().ok(),
+            "caption_enc" => caption_enc = Some(bytes.to_vec()),
+            "original" => {
                 if bytes.len() > MAX_UPLOAD_BYTES {
                     return Err(bad("images are limited to 15 MB"));
                 }
-                file = Some(bytes.to_vec());
+                original = Some(bytes.to_vec());
             }
+            "thumb" => thumb = Some(bytes.to_vec()),
             _ => {}
         }
     }
-    let entry_id = entry_id.ok_or_else(|| bad("entry_id is required"))?;
-    let file = file.ok_or_else(|| bad("file is required"))?;
+    let upload = Upload {
+        id: id.ok_or_else(|| bad("id is required"))?,
+        entry_id: entry_id.ok_or_else(|| bad("entry_id is required"))?,
+        mime: mime.ok_or_else(|| bad("mime is required"))?,
+        width: width.ok_or_else(|| bad("width is required"))?,
+        height: height.ok_or_else(|| bad("height is required"))?,
+        caption_enc,
+        original: original.ok_or_else(|| bad("original is required"))?,
+        thumb: thumb.ok_or_else(|| bad("thumb is required"))?,
+    };
     Ok((
         StatusCode::CREATED,
-        Json(s.media.upload(&actor, entry_id, caption, file).await?),
+        Json(s.media.upload(&actor, upload).await?),
     ))
 }
 
@@ -67,7 +92,8 @@ pub async fn list(
 
 #[derive(Deserialize)]
 pub struct CaptionBody {
-    caption: Option<String>,
+    #[serde(default, with = "b64::option")]
+    caption_enc: Option<Vec<u8>>,
 }
 
 pub async fn set_caption(
@@ -76,7 +102,7 @@ pub async fn set_caption(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(b): ApiJson<CaptionBody>,
 ) -> ApiResult<Json<MediaDto>> {
-    Ok(Json(s.media.set_caption(&actor, id, b.caption).await?))
+    Ok(Json(s.media.set_caption(&actor, id, b.caption_enc).await?))
 }
 
 pub async fn delete(
@@ -88,83 +114,45 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-pub struct Signed {
-    exp: i64,
-    sig: String,
-}
-
-/// Unauthenticated by design (for `<img src>`); the HMAC signature in the query authorizes.
-pub async fn serve(
+/// Encrypted bytes; the client decrypts into a Blob URL. A media id's content never changes,
+/// so private clients may cache it for a long time.
+pub async fn download(
     State(s): State<AppState>,
+    user: AuthUser,
     ApiPath((id, variant)): ApiPath<(Uuid, String)>,
-    ApiQuery(q): ApiQuery<Signed>,
 ) -> ApiResult<Response> {
     let variant = Variant::parse(&variant).ok_or(DomainError::NotFound)?;
-    let served = s.media.serve(id, variant, q.exp, &q.sig).await?;
-    let mut res = served.bytes.into_response();
+    let bytes = s.media.download(user.id, id, variant).await?;
+    let mut res = bytes.into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&served.mime)
-            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        HeaderValue::from_static("application/octet-stream"),
     );
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("inline"),
-    );
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
     Ok(res)
 }
 
 #[derive(Deserialize)]
-pub struct LinkBody {
+pub struct PreviewBody {
     url: String,
 }
 
-pub async fn add_link(
-    State(s): State<AppState>,
-    actor: Actor,
-    ApiPath(entry_id): ApiPath<Uuid>,
-    ApiJson(b): ApiJson<LinkBody>,
-) -> ApiResult<impl IntoResponse> {
-    s.limiter
-        .hit(&format!("links:{}", actor.user_id), 60, 3600)
-        .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(s.media.add_link(&actor, entry_id, &b.url).await?),
-    ))
-}
-
-pub async fn list_links(
+/// Fetches title/description/image for a pasted URL. Nothing about the URL is stored.
+pub async fn preview(
     State(s): State<AppState>,
     user: AuthUser,
-    ApiPath(entry_id): ApiPath<Uuid>,
-) -> ApiResult<Json<Vec<LinkDto>>> {
-    Ok(Json(s.media.list_links(user.id, entry_id).await?))
-}
-
-pub async fn delete_link(
-    State(s): State<AppState>,
-    actor: Actor,
-    ApiPath(id): ApiPath<Uuid>,
-) -> ApiResult<StatusCode> {
-    s.media.delete_link(&actor, id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    ApiJson(b): ApiJson<PreviewBody>,
+) -> ApiResult<Json<LinkPreview>> {
+    s.limiter
+        .hit(&format!("links:{}", user.id), 60, 3600)
+        .await?;
+    Ok(Json(s.media.preview(&b.url).await?))
 }

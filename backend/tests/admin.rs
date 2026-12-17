@@ -24,7 +24,9 @@ async fn setup(t: &TestApp) -> String {
             .await
             .unwrap()
     );
-    token(t, "root@x.com", "admin-pass-1").await
+    let r = t.login_seeded("root@x.com", "admin-pass-1").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    format!("Bearer {}", r.body["access_token"].as_str().unwrap())
 }
 
 async fn as_admin(

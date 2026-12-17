@@ -44,13 +44,17 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/captcha", get(auth::captcha))
+        .route("/auth/prelogin", post(auth::prelogin))
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/forgot", post(auth::forgot_password))
         .route("/auth/reset", post(auth::reset_password))
+        .route("/auth/reset/info", post(auth::reset_info))
         .route("/me", get(auth::me))
+        .route("/me/keys", get(auth::my_keys).post(auth::init_keys))
+        .route("/me/password", post(auth::change_password))
         .route("/entries", get(entries::list).post(entries::create))
         .route("/entries/diary", get(entries::diary))
         .route("/entries/trash/empty", post(entries::empty_trash))
@@ -62,10 +66,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/entries/{id}/restore", post(entries::restore))
         .route("/entries/{id}/purge", delete(entries::purge))
-        .route(
-            "/entries/{id}/checklist/{item_id}/toggle",
-            post(entries::toggle_item),
-        )
         .route("/entries/{id}/labels", put(entries::set_labels))
         .route(
             "/labels",
@@ -75,7 +75,7 @@ pub fn router(state: AppState) -> Router {
             "/labels/{id}",
             axum::routing::patch(entries::rename_label).delete(entries::delete_label),
         )
-        .route("/search", get(entries::search))
+        .route("/search", post(entries::search))
         .route("/ws/ticket", post(ws::ticket))
         .route(
             "/media",
@@ -85,13 +85,9 @@ pub fn router(state: AppState) -> Router {
             "/media/{id}",
             axum::routing::patch(media::set_caption).delete(media::delete),
         )
-        .route("/media/{id}/{variant}", get(media::serve))
+        .route("/media/{id}/{variant}", get(media::download))
         .route("/entries/{id}/media", get(media::list))
-        .route(
-            "/entries/{id}/links",
-            get(media::list_links).post(media::add_link),
-        )
-        .route("/links/{id}", delete(media::delete_link))
+        .route("/link-preview", post(media::preview))
         .route("/admin/metrics", get(admin::metrics))
         .route("/admin/users", get(admin::list_users))
         .route(

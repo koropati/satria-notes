@@ -10,9 +10,10 @@ use uuid::Uuid;
 
 use super::AppState;
 use super::error::{ApiError, ApiJson};
-use crate::application::auth::{AuthTokens, UserView};
+use crate::application::auth::{AuthTokens, Credentials, ResetMode, UserView};
+use crate::application::b64;
 use crate::domain::events::Actor;
-use crate::domain::{DomainError, Role};
+use crate::domain::{DomainError, KdfParams, Role, WrappedKeys};
 use crate::infrastructure::redis_store::REFRESH_TTL_SECS;
 
 const REFRESH_COOKIE: &str = "notes_refresh";
@@ -123,6 +124,9 @@ struct TokenResponse {
     token_type: &'static str,
     expires_in: u64,
     user: UserView,
+    /// Content key wrapped by the password-derived key (absent until keys are set up).
+    #[serde(with = "b64::option")]
+    wrapped_key: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
 }
@@ -149,9 +153,63 @@ fn token_response(
         token_type: "Bearer",
         expires_in: t.expires_in,
         user: t.user,
+        wrapped_key: t.wrapped_key,
         refresh_token: native.then_some(t.refresh_token),
     };
     (status, jar, axum::Json(body))
+}
+
+/// Wire form of `KdfParams`.
+#[derive(Deserialize, serde::Serialize)]
+pub struct KdfJson {
+    #[serde(with = "b64")]
+    salt: Vec<u8>,
+    m: i32,
+    t: i32,
+    p: i32,
+}
+
+impl From<KdfJson> for KdfParams {
+    fn from(k: KdfJson) -> Self {
+        KdfParams {
+            salt: k.salt,
+            m: k.m,
+            t: k.t,
+            p: k.p,
+        }
+    }
+}
+
+impl From<KdfParams> for KdfJson {
+    fn from(k: KdfParams) -> Self {
+        KdfJson {
+            salt: k.salt,
+            m: k.m,
+            t: k.t,
+            p: k.p,
+        }
+    }
+}
+
+/// Wire form of `WrappedKeys`.
+#[derive(Deserialize)]
+pub struct KeysJson {
+    #[serde(with = "b64")]
+    wrapped_key: Vec<u8>,
+    #[serde(with = "b64")]
+    recovery_wrapped_key: Vec<u8>,
+    #[serde(with = "b64")]
+    key_check: Vec<u8>,
+}
+
+impl From<KeysJson> for WrappedKeys {
+    fn from(k: KeysJson) -> Self {
+        WrappedKeys {
+            wrapped_key: k.wrapped_key,
+            recovery_wrapped_key: k.recovery_wrapped_key,
+            key_check: k.key_check,
+        }
+    }
 }
 
 pub async fn captcha(
@@ -163,10 +221,28 @@ pub async fn captcha(
 }
 
 #[derive(Deserialize)]
+pub struct PreloginRequest {
+    email: String,
+}
+
+/// KDF parameters for an email, so the client can derive its auth key before logging in.
+pub async fn prelogin(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<PreloginRequest>,
+) -> Result<axum::Json<KdfJson>, ApiError> {
+    state.limiter.hit(&format!("prelogin:{ip}"), 30, 60).await?;
+    Ok(axum::Json(state.auth.prelogin(&req.email).await?.into()))
+}
+
+#[derive(Deserialize)]
 pub struct RegisterRequest {
     name: String,
     email: String,
-    password: String,
+    #[serde(with = "b64")]
+    auth_key: Vec<u8>,
+    kdf: KdfJson,
+    keys: KeysJson,
     captcha: String,
 }
 
@@ -178,9 +254,13 @@ pub async fn register(
     ApiJson(req): ApiJson<RegisterRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.limiter.hit(&format!("auth:{ip}"), 10, 60).await?;
+    let creds = Credentials {
+        auth_key: req.auth_key,
+        kdf: req.kdf.into(),
+    };
     let tokens = state
         .auth
-        .register(&req.name, &req.email, &req.password, &req.captcha)
+        .register(&req.name, &req.email, creds, req.keys.into(), &req.captcha)
         .await?;
     Ok(token_response(
         &state,
@@ -194,7 +274,8 @@ pub async fn register(
 #[derive(Deserialize)]
 pub struct LoginRequest {
     email: String,
-    password: String,
+    #[serde(with = "b64")]
+    auth_key: Vec<u8>,
     captcha: String,
 }
 
@@ -213,7 +294,7 @@ pub async fn login(
         .await?;
     let tokens = state
         .auth
-        .login(&req.email, &req.password, &req.captcha)
+        .login(&req.email, &req.auth_key, &req.captcha)
         .await?;
     Ok(token_response(
         &state,
@@ -286,9 +367,46 @@ pub async fn forgot_password(
 }
 
 #[derive(Deserialize)]
+pub struct ResetInfoRequest {
+    token: String,
+}
+
+#[derive(serde::Serialize)]
+struct ResetInfoResponse {
+    #[serde(with = "b64::option")]
+    recovery_wrapped_key: Option<Vec<u8>>,
+    #[serde(with = "b64::option")]
+    key_check: Option<Vec<u8>>,
+}
+
+/// Recovery-wrapped key for the reset page (the token stays valid).
+pub async fn reset_info(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<ResetInfoRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.limiter.hit(&format!("auth:{ip}"), 10, 60).await?;
+    let (recovery_wrapped_key, key_check) = state.auth.reset_info(&req.token).await?;
+    Ok(axum::Json(ResetInfoResponse {
+        recovery_wrapped_key,
+        key_check,
+    }))
+}
+
+#[derive(Deserialize)]
 pub struct ResetRequest {
     token: String,
-    password: String,
+    #[serde(with = "b64")]
+    auth_key: Vec<u8>,
+    kdf: KdfJson,
+    /// With the recovery key: the same content key re-wrapped for the new password.
+    #[serde(default, with = "b64::option")]
+    wrapped_key: Option<Vec<u8>>,
+    #[serde(default, with = "b64::option")]
+    key_check: Option<Vec<u8>>,
+    /// Without it: brand-new keys, and every entry is deleted.
+    #[serde(default)]
+    new_keys: Option<KeysJson>,
 }
 
 pub async fn reset_password(
@@ -297,7 +415,24 @@ pub async fn reset_password(
     ApiJson(req): ApiJson<ResetRequest>,
 ) -> Result<StatusCode, ApiError> {
     state.limiter.hit(&format!("auth:{ip}"), 10, 60).await?;
-    state.auth.reset_password(&req.token, &req.password).await?;
+    let mode = match (req.wrapped_key, req.key_check, req.new_keys) {
+        (Some(wrapped_key), Some(key_check), None) => ResetMode::Recover {
+            wrapped_key,
+            key_check,
+        },
+        (None, None, Some(keys)) => ResetMode::Wipe { keys: keys.into() },
+        _ => {
+            return Err(DomainError::Validation(
+                "send wrapped_key + key_check (recovery) or new_keys (start over)".into(),
+            )
+            .into());
+        }
+    };
+    let creds = Credentials {
+        auth_key: req.auth_key,
+        kdf: req.kdf.into(),
+    };
+    state.auth.reset_password(&req.token, creds, mode).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -306,6 +441,66 @@ pub async fn me(
     user: AuthUser,
 ) -> Result<axum::Json<UserView>, ApiError> {
     Ok(axum::Json(state.auth.me(user.id).await?))
+}
+
+#[derive(serde::Serialize)]
+struct MyKeys {
+    kdf: KdfJson,
+    #[serde(with = "b64::option")]
+    wrapped_key: Option<Vec<u8>>,
+}
+
+/// For unlocking on a device that has a session but no cached key.
+pub async fn my_keys(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    let (kdf, wrapped_key) = state.auth.my_keys(user.id).await?;
+    Ok(axum::Json(MyKeys {
+        kdf: kdf.into(),
+        wrapped_key,
+    }))
+}
+
+/// First-time key setup (the seeded admin's first login).
+pub async fn init_keys(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(keys): ApiJson<KeysJson>,
+) -> Result<StatusCode, ApiError> {
+    state.auth.init_keys(user.id, keys.into()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordRequest {
+    #[serde(with = "b64")]
+    current_auth_key: Vec<u8>,
+    #[serde(with = "b64")]
+    auth_key: Vec<u8>,
+    kdf: KdfJson,
+    #[serde(with = "b64")]
+    wrapped_key: Vec<u8>,
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .limiter
+        .hit(&format!("password:{}", user.id), 5, 15 * 60)
+        .await?;
+    let creds = Credentials {
+        auth_key: req.auth_key,
+        kdf: req.kdf.into(),
+    };
+    state
+        .auth
+        .change_password(user.id, &req.current_auth_key, creds, req.wrapped_key)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Authenticated writer plus the client id (`X-Client-Id`) used to tag real-time events.

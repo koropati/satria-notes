@@ -16,7 +16,7 @@ use crate::domain::media::{LinkFetcher, PageMeta};
 
 const MAX_REDIRECTS: usize = 3;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 fn blocked(why: &str) -> DomainError {
     DomainError::Validation(format!("link not allowed: {why}"))
@@ -134,7 +134,10 @@ impl SafeFetcher {
                 .header(ACCEPT, accept)
                 .send()
                 .await
-                .map_err(|e| DomainError::Validation(format!("fetch failed: {e}")))?;
+                // `without_url`: the URL is the user's private data and must not reach logs.
+                .map_err(|e| {
+                    DomainError::Validation(format!("fetch failed: {}", e.without_url()))
+                })?;
             if res.status().is_redirection() {
                 let location = res
                     .headers()
@@ -163,7 +166,7 @@ impl SafeFetcher {
             while let Some(chunk) = res
                 .chunk()
                 .await
-                .map_err(|e| DomainError::Validation(format!("read failed: {e}")))?
+                .map_err(|e| DomainError::Validation(format!("read failed: {}", e.without_url())))?
             {
                 if body.len() + chunk.len() > max_bytes {
                     return Err(blocked("response too large"));

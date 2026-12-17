@@ -272,6 +272,16 @@ impl SessionStore for RedisStore {
         Ok(Some(user_id))
     }
 
+    async fn peek_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError> {
+        let mut con = self.con.clone();
+        let user: Option<String> = redis::cmd("GET")
+            .arg(self.key(&format!("reset:{}", digest(token))))
+            .query_async(&mut con)
+            .await
+            .map_err(redis_err)?;
+        Ok(user.and_then(|u| u.parse().ok()))
+    }
+
     async fn issue_ws_ticket(&self, user_id: Uuid) -> Result<String, DomainError> {
         let ticket = new_token();
         let mut con = self.con.clone();

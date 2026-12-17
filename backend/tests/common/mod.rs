@@ -8,12 +8,16 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use notes_server::config::Config;
 use notes_server::domain::DomainError;
+use notes_server::domain::KdfParams;
 use notes_server::domain::auth::Mailer;
 use notes_server::infrastructure::captcha::solve;
+use notes_server::infrastructure::client_kdf::derive_auth_key;
 use notes_server::presentation::{AppState, router};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
@@ -29,6 +33,24 @@ impl Mailer for Outbox {
     }
 }
 
+pub fn b64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+/// Stand-in for the client's Argon2id+HKDF output: any 32 bytes work, the server only hashes it.
+pub fn auth_key(password: &str) -> String {
+    b64(&Sha256::digest(password.as_bytes()))
+}
+
+/// Shape-valid wrapped keys (the server cannot and does not open them).
+pub fn fake_keys(tag: u8) -> Value {
+    json!({
+        "wrapped_key": b64(&[tag; 93]),
+        "recovery_wrapped_key": b64(&[tag + 1; 93]),
+        "key_check": b64(&[tag + 2; 32]),
+    })
+}
+
 pub struct TestApp {
     pub router: Router,
     pub state: AppState,
@@ -41,7 +63,6 @@ pub fn test_config() -> Config {
         port: 0,
         database_url: String::new(),
         redis_url: std::env::var("REDIS_URL").expect("REDIS_URL must point at a test Redis/Valkey"),
-        master_key: Zeroizing::new([7; 32]),
         jwt_secret: Zeroizing::new("test-jwt-secret-that-is-long-enough-123".into()),
         public_url: "https://notes.test".into(),
         trust_proxy: false,
@@ -152,13 +173,21 @@ impl TestApp {
         solve(&res.body).expect("captcha solvable")
     }
 
+    /// Registers like the web client would: derived auth key + wrapped keys (opaque here).
     pub async fn register(&self, email: &str, password: &str) -> Res {
         let captcha = self.captcha().await;
         self.call(
             Method::POST,
             "/api/v1/auth/register",
             &[],
-            Some(json!({"name": "Test", "email": email, "password": password, "captcha": captcha})),
+            Some(json!({
+                "name": "Test",
+                "email": email,
+                "auth_key": auth_key(password),
+                "kdf": {"salt": b64(&[3; 16]), "m": 65536, "t": 3, "p": 1},
+                "keys": fake_keys(1),
+                "captcha": captcha,
+            })),
         )
         .await
     }
@@ -169,7 +198,35 @@ impl TestApp {
             Method::POST,
             "/api/v1/auth/login",
             &[],
-            Some(json!({"email": email, "password": password, "captcha": captcha})),
+            Some(json!({"email": email, "auth_key": auth_key(password), "captcha": captcha})),
+        )
+        .await
+    }
+
+    /// Logs in an account seeded server-side: fetch its KDF, derive exactly like the browser.
+    pub async fn login_seeded(&self, email: &str, password: &str) -> Res {
+        let kdf = self
+            .call(
+                Method::POST,
+                "/api/v1/auth/prelogin",
+                &[],
+                Some(json!({"email": email})),
+            )
+            .await
+            .body;
+        let params = KdfParams {
+            salt: STANDARD.decode(kdf["salt"].as_str().unwrap()).unwrap(),
+            m: kdf["m"].as_i64().unwrap() as i32,
+            t: kdf["t"].as_i64().unwrap() as i32,
+            p: kdf["p"].as_i64().unwrap() as i32,
+        };
+        let key = derive_auth_key(password, &params).unwrap();
+        let captcha = self.captcha().await;
+        self.call(
+            Method::POST,
+            "/api/v1/auth/login",
+            &[],
+            Some(json!({"email": email, "auth_key": b64(&key), "captcha": captcha})),
         )
         .await
     }

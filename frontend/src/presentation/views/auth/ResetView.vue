@@ -1,8 +1,11 @@
 <script setup lang="ts">
+// Password reset under E2EE: the recovery key re-opens the same notes; without it the account
+// starts over empty (explicitly confirmed) and a new recovery key is shown.
 import { computed, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import { useSessionStore } from '@/application/stores/session'
+import RecoveryKeyCard from '../../components/RecoveryKeyCard.vue'
 import AuthCard from './AuthCard.vue'
 
 const session = useSessionStore()
@@ -10,9 +13,20 @@ const route = useRoute()
 const token = computed(() => (typeof route.query.token === 'string' ? route.query.token : ''))
 const password = ref('')
 const confirm = ref('')
+const recovery = ref('')
+const noRecovery = ref(false)
+const wipeConfirmed = ref(false)
 const error = ref('')
 const done = ref(false)
+const newKey = ref<string | null>(null)
 const busy = ref(false)
+
+const canSubmit = computed(
+  () =>
+    !busy.value &&
+    password.value.length >= 8 &&
+    (noRecovery.value ? wipeConfirmed.value : recovery.value.trim().length > 0),
+)
 
 async function submit() {
   if (password.value !== confirm.value) {
@@ -22,7 +36,11 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    await session.resetPassword(token.value, password.value)
+    newKey.value = await session.resetPassword(
+      token.value,
+      password.value,
+      noRecovery.value ? null : recovery.value,
+    )
     done.value = true
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Reset gagal'
@@ -33,13 +51,19 @@ async function submit() {
 </script>
 
 <template>
-  <AuthCard title="Kata sandi baru" subtitle="Semua perangkat lain akan dikeluarkan.">
-    <div v-if="done" class="space-y-4">
-      <p class="rounded-lg bg-green-50 px-4 py-3 text-sm text-green-800 dark:bg-green-950/50 dark:text-green-300" role="status">
-        Kata sandi diganti. Silakan masuk lagi.
-      </p>
-      <RouterLink :to="{ name: 'login' }" class="btn-primary w-full">Masuk</RouterLink>
-    </div>
+  <AuthCard
+    :title="newKey ? 'Recovery key baru' : 'Kata sandi baru'"
+    :subtitle="newKey ? 'Akun dimulai dari awal. Simpan kunci baru ini.' : 'Semua perangkat lain akan dikeluarkan.'"
+  >
+    <template v-if="done">
+      <RecoveryKeyCard v-if="newKey" :recovery-key="newKey" @done="newKey = null" />
+      <div v-else class="space-y-4">
+        <p class="rounded-lg bg-green-50 px-4 py-3 text-sm text-green-800 dark:bg-green-950/50 dark:text-green-300" role="status">
+          Kata sandi diganti. Silakan masuk lagi.
+        </p>
+        <RouterLink :to="{ name: 'login' }" class="btn-primary w-full">Masuk</RouterLink>
+      </div>
+    </template>
     <p v-else-if="!token" class="text-sm text-red-600">Tautan tidak lengkap. Buka lagi tautan dari email.</p>
     <form v-else class="space-y-4" @submit.prevent="submit">
       <label class="block">
@@ -50,8 +74,26 @@ async function submit() {
         <span class="mb-1 block text-sm font-medium">Ulangi kata sandi</span>
         <input v-model="confirm" type="password" autocomplete="new-password" required class="field" />
       </label>
+      <label v-if="!noRecovery" class="block">
+        <span class="mb-1 block text-sm font-medium">Recovery key</span>
+        <input v-model="recovery" autocomplete="off" spellcheck="false" class="field font-mono" placeholder="XXXX-XXXX-…" />
+        <span class="mt-1 block text-xs text-stone-500">Dibutuhkan untuk membuka kembali catatanmu.</span>
+      </label>
+      <label class="flex items-start gap-3 text-sm">
+        <input v-model="noRecovery" type="checkbox" class="mt-0.5 size-4 accent-accent-600" />
+        Saya tidak punya recovery key.
+      </label>
+      <div v-if="noRecovery" class="space-y-3 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">
+        <p>Tanpa recovery key, catatan lama tidak bisa dibuka siapa pun. Akun akan dimulai dari awal dan <strong>semua catatan, label, dan foto dihapus</strong>.</p>
+        <label class="flex items-start gap-3">
+          <input v-model="wipeConfirmed" type="checkbox" class="mt-0.5 size-4 accent-red-600" />
+          Saya mengerti dan ingin menghapus semuanya.
+        </label>
+      </div>
       <p v-if="error" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300" role="alert">{{ error }}</p>
-      <button class="btn-primary w-full" :disabled="busy">Simpan</button>
+      <button class="w-full" :class="noRecovery ? 'btn-danger' : 'btn-primary'" :disabled="!canSubmit">
+        {{ busy ? 'Memproses…' : noRecovery ? 'Hapus semua & buat kata sandi baru' : 'Simpan' }}
+      </button>
     </form>
   </AuthCard>
 </template>

@@ -2,7 +2,37 @@
 mod common;
 
 use axum::http::{Method, header};
-use common::app;
+use common::{Res, TestApp, app, auth_key, b64, fake_keys};
+
+async fn register_raw(t: &TestApp, kdf: serde_json::Value, auth: String) -> Res {
+    let captcha = t.captcha().await;
+    t.call(
+        Method::POST,
+        "/api/v1/auth/register",
+        &[],
+        Some(
+            json!({"name": "W", "email": "w@x.com", "auth_key": auth, "kdf": kdf,
+                    "keys": fake_keys(1), "captcha": captcha}),
+        ),
+    )
+    .await
+}
+
+async fn reset_with(t: &TestApp, check: String, token: &str) -> Res {
+    t.call(
+        Method::POST,
+        "/api/v1/auth/reset",
+        &[],
+        Some(json!({
+            "token": token,
+            "auth_key": auth_key("brand-new-pass"),
+            "kdf": {"salt": b64(&[9; 16]), "m": 65536, "t": 3, "p": 1},
+            "wrapped_key": b64(&[7; 93]),
+            "key_check": check,
+        })),
+    )
+    .await
+}
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -74,7 +104,7 @@ async fn native_clients_get_refresh_token_in_body(db: PgPool) {
             Method::POST,
             "/api/v1/auth/login",
             &[("x-client", "native")],
-            Some(json!({"email": "n@x.com", "password": "password123", "captcha": captcha})),
+            Some(json!({"email": "n@x.com", "auth_key": auth_key("password123"), "captcha": captcha})),
         )
         .await;
     assert_eq!(res.status, 200);
@@ -147,7 +177,7 @@ async fn captcha_is_required_and_single_use(db: PgPool) {
             Method::POST,
             "/api/v1/auth/login",
             &[],
-            Some(json!({"email": "c@x.com", "password": "password123", "captcha": captcha})),
+            Some(json!({"email": "c@x.com", "auth_key": auth_key("password123"), "captcha": captcha})),
         )
     };
     let bad = login("bm90IGEgcGF5bG9hZA==".into()).await;
@@ -174,7 +204,7 @@ async fn wrong_password_and_login_rate_limit(db: PgPool) {
                 Method::POST,
                 "/api/v1/auth/login",
                 &[],
-                Some(json!({"email": "L@x.com", "password": "x", "captcha": "x"})),
+                Some(json!({"email": "L@x.com", "auth_key": auth_key("x"), "captcha": "x"})),
             )
             .await;
         assert_eq!(r.status, 400);
@@ -184,7 +214,7 @@ async fn wrong_password_and_login_rate_limit(db: PgPool) {
             Method::POST,
             "/api/v1/auth/login",
             &[],
-            Some(json!({"email": "l@x.com", "password": "x", "captcha": "x"})),
+            Some(json!({"email": "l@x.com", "auth_key": auth_key("x"), "captcha": "x"})),
         )
         .await;
     assert_eq!(r.status, 429);
@@ -194,10 +224,21 @@ async fn wrong_password_and_login_rate_limit(db: PgPool) {
 #[sqlx::test]
 async fn validation_and_duplicates(db: PgPool) {
     let t = app(db).await;
-    assert_eq!(t.register("v@x.com", "short").await.status, 422);
     assert_eq!(t.register("not-an-email", "password123").await.status, 422);
     assert_eq!(t.register("v@x.com", "password123").await.status, 201);
     assert_eq!(t.register("V@x.com", "password123").await.status, 409);
+    let weak = json!({"salt": b64(&[1; 16]), "m": 1024, "t": 1, "p": 1});
+    assert_eq!(
+        register_raw(&t, weak, auth_key("p")).await.status,
+        422,
+        "KDF cannot be weakened"
+    );
+    let ok_kdf = json!({"salt": b64(&[1; 16]), "m": 65536, "t": 3, "p": 1});
+    assert_eq!(
+        register_raw(&t, ok_kdf, b64(&[1; 8])).await.status,
+        422,
+        "auth_key must be 32 bytes"
+    );
     let r = t
         .call(
             Method::POST,
@@ -221,7 +262,11 @@ async fn rbac_admin_routes(db: PgPool) {
     );
     let user = t.register("u@x.com", "password123").await;
     let user_token = user.body["access_token"].as_str().unwrap();
-    let admin = t.login("root@x.com", "admin-pass-1").await;
+    let admin = t.login_seeded("root@x.com", "admin-pass-1").await;
+    assert_eq!(
+        admin.body["user"]["has_keys"], false,
+        "keys are set up in the browser"
+    );
     assert_eq!(admin.body["user"]["role"], "admin");
     let admin_token = admin.body["access_token"].as_str().unwrap();
 
@@ -294,17 +339,29 @@ async fn forgot_and_reset_password_revokes_sessions(db: PgPool) {
 
     // Revocation granularity is one second (JWT `iat`).
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let reset = |pw: &'static str, token: String| {
-        t.call(
+    let info = t
+        .call(
             Method::POST,
-            "/api/v1/auth/reset",
+            "/api/v1/auth/reset/info",
             &[],
-            Some(json!({"token": token, "password": pw})),
+            Some(json!({"token": token})),
         )
-    };
-    assert_eq!(reset("short", token.clone()).await.status, 422);
-    assert_eq!(reset("brand-new-pass", token.clone()).await.status, 204);
-    assert_eq!(reset("another-pass", token).await.status, 422, "single use");
+        .await;
+    assert_eq!(info.status, 200);
+    assert_eq!(info.body["recovery_wrapped_key"], b64(&[2; 93]));
+    let check = info.body["key_check"].as_str().unwrap().to_owned();
+    let wrong = reset_with(&t, b64(&[0; 32]), &token).await;
+    assert_eq!(wrong.status, 422, "wrong recovery key");
+    assert_eq!(
+        reset_with(&t, check.clone(), &token).await.status,
+        204,
+        "link survived the typo"
+    );
+    assert_eq!(
+        reset_with(&t, check, &token).await.status,
+        422,
+        "single use"
+    );
 
     assert_eq!(
         t.get_auth("/api/v1/me", &old_access).await.status,
@@ -317,5 +374,11 @@ async fn forgot_and_reset_password_revokes_sessions(db: PgPool) {
         "old sessions revoked"
     );
     assert_eq!(t.login("f@x.com", "password123").await.status, 401);
-    assert_eq!(t.login("f@x.com", "brand-new-pass").await.status, 200);
+    let back = t.login("f@x.com", "brand-new-pass").await;
+    assert_eq!(back.status, 200);
+    assert_eq!(
+        back.body["wrapped_key"],
+        b64(&[7; 93]),
+        "same content key, new wrap"
+    );
 }

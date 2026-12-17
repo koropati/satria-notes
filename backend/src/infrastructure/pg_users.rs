@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::auth::UserRepository;
-use crate::domain::{DomainError, Role, User, UserStatus};
+use crate::domain::{DomainError, KdfParams, Role, User, UserStatus, WrappedKeys};
 
 pub struct PgUserRepository(pub PgPool);
 
@@ -16,7 +16,13 @@ struct Row {
     password_hash: String,
     role: String,
     status: String,
-    key_salt: Vec<u8>,
+    kdf_salt: Vec<u8>,
+    kdf_m: i32,
+    kdf_t: i32,
+    kdf_p: i32,
+    wrapped_key: Option<Vec<u8>>,
+    recovery_wrapped_key: Option<Vec<u8>>,
+    key_check: Option<Vec<u8>>,
     created_at: OffsetDateTime,
     last_login_at: Option<OffsetDateTime>,
 }
@@ -24,6 +30,14 @@ struct Row {
 impl TryFrom<Row> for User {
     type Error = DomainError;
     fn try_from(r: Row) -> Result<Self, DomainError> {
+        let keys = match (r.wrapped_key, r.recovery_wrapped_key, r.key_check) {
+            (Some(wrapped_key), Some(recovery_wrapped_key), Some(key_check)) => Some(WrappedKeys {
+                wrapped_key,
+                recovery_wrapped_key,
+                key_check,
+            }),
+            _ => None,
+        };
         Ok(User {
             role: Role::parse(&r.role).ok_or_else(|| DomainError::internal("bad role"))?,
             status: UserStatus::parse(&r.status)
@@ -32,7 +46,13 @@ impl TryFrom<Row> for User {
             email: r.email,
             name: r.name,
             password_hash: r.password_hash,
-            key_salt: r.key_salt,
+            kdf: KdfParams {
+                salt: r.kdf_salt,
+                m: r.kdf_m,
+                t: r.kdf_t,
+                p: r.kdf_p,
+            },
+            keys,
             created_at: r.created_at,
             last_login_at: r.last_login_at,
         })
@@ -43,7 +63,8 @@ macro_rules! select_user {
     ($filter:literal) => {
         concat!(
             "SELECT id, email, name, password_hash, role::text AS role, status::text AS status, ",
-            "key_salt, created_at, last_login_at FROM users WHERE ",
+            "kdf_salt, kdf_m, kdf_t, kdf_p, wrapped_key, recovery_wrapped_key, key_check, ",
+            "created_at, last_login_at FROM users WHERE ",
             $filter
         )
     };
@@ -56,9 +77,13 @@ pub(crate) fn db_err(e: sqlx::Error) -> DomainError {
 #[async_trait]
 impl UserRepository for PgUserRepository {
     async fn create(&self, u: &User) -> Result<(), DomainError> {
+        let keys = u.keys.as_ref();
         let res = sqlx::query(
-            "INSERT INTO users (id, email, name, password_hash, role, status, key_salt, created_at)
-             VALUES ($1, $2, $3, $4, $5::user_role, $6::user_status, $7, $8)",
+            "INSERT INTO users (id, email, name, password_hash, role, status, kdf_salt, kdf_m,
+                                kdf_t, kdf_p, wrapped_key, recovery_wrapped_key, key_check,
+                                created_at)
+             VALUES ($1, $2, $3, $4, $5::user_role, $6::user_status, $7, $8, $9, $10, $11, $12,
+                     $13, $14)",
         )
         .bind(u.id)
         .bind(&u.email)
@@ -66,7 +91,13 @@ impl UserRepository for PgUserRepository {
         .bind(&u.password_hash)
         .bind(u.role.as_str())
         .bind(u.status.as_str())
-        .bind(&u.key_salt)
+        .bind(&u.kdf.salt)
+        .bind(u.kdf.m)
+        .bind(u.kdf.t)
+        .bind(u.kdf.p)
+        .bind(keys.map(|k| &k.wrapped_key))
+        .bind(keys.map(|k| &k.recovery_wrapped_key))
+        .bind(keys.map(|k| &k.key_check))
         .bind(u.created_at)
         .execute(&self.0)
         .await;
@@ -99,14 +130,69 @@ impl UserRepository for PgUserRepository {
             .transpose()
     }
 
-    async fn set_password(&self, id: Uuid, password_hash: &str) -> Result<(), DomainError> {
-        sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
-            .bind(id)
-            .bind(password_hash)
-            .execute(&self.0)
-            .await
-            .map_err(db_err)?;
+    async fn set_credentials(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        kdf: &KdfParams,
+        keys: Option<&WrappedKeys>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE users SET password_hash = $2, kdf_salt = $3, kdf_m = $4, kdf_t = $5,
+                    kdf_p = $6,
+                    wrapped_key = CASE WHEN $10 THEN $7 ELSE wrapped_key END,
+                    recovery_wrapped_key = CASE WHEN $10 THEN $8 ELSE recovery_wrapped_key END,
+                    key_check = CASE WHEN $10 THEN $9 ELSE key_check END,
+                    updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(password_hash)
+        .bind(&kdf.salt)
+        .bind(kdf.m)
+        .bind(kdf.t)
+        .bind(kdf.p)
+        .bind(keys.map(|k| &k.wrapped_key))
+        .bind(keys.map(|k| &k.recovery_wrapped_key))
+        .bind(keys.map(|k| &k.key_check))
+        .bind(keys.is_some())
+        .execute(&self.0)
+        .await
+        .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn init_keys(&self, id: Uuid, keys: &WrappedKeys) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE users SET wrapped_key = $2, recovery_wrapped_key = $3, key_check = $4,
+                    updated_at = now()
+             WHERE id = $1 AND wrapped_key IS NULL",
+        )
+        .bind(id)
+        .bind(&keys.wrapped_key)
+        .bind(&keys.recovery_wrapped_key)
+        .bind(&keys.key_check)
+        .execute(&self.0)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn wipe_content(&self, id: Uuid) -> Result<(), DomainError> {
+        // Media rows and search tokens cascade from entries; files are removed by the media GC.
+        let mut tx = self.0.begin().await.map_err(db_err)?;
+        for sql in [
+            "DELETE FROM entries WHERE user_id = $1",
+            "DELETE FROM labels WHERE user_id = $1",
+            "DELETE FROM media WHERE user_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
     }
 
     async fn touch_login(&self, id: Uuid) -> Result<(), DomainError> {
@@ -124,14 +210,5 @@ impl UserRepository for PgUserRepository {
             .await
             .map_err(db_err)?;
         Ok(n)
-    }
-
-    async fn key_salt(&self, id: Uuid) -> Result<Option<Vec<u8>>, DomainError> {
-        let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT key_salt FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.0)
-            .await
-            .map_err(db_err)?;
-        Ok(row.map(|r| r.0))
     }
 }

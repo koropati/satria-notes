@@ -15,10 +15,9 @@ use application::entries::EntryService;
 use application::media::MediaService;
 use config::Config;
 use domain::auth::Mailer;
-use infrastructure::crypto::{HmacBlindIndexer, KeyDeriver, XChaChaCipher};
 use infrastructure::{
-    captcha, jwt, link_fetcher, mailer, media_store, password, pg_admin, pg_entries, pg_media,
-    pg_users, realtime, redis_store,
+    captcha, client_kdf, jwt, link_fetcher, mailer, media_store, password, pg_admin, pg_entries,
+    pg_media, pg_users, realtime, redis_store,
 };
 use presentation::AppState;
 
@@ -42,27 +41,17 @@ pub async fn wire(
     };
     let secret = config.jwt_secret.as_bytes();
     let users = Arc::new(pg_users::PgUserRepository(db.clone()));
-    let keys = KeyDeriver::new(config.master_key.clone());
     let entry_repo = Arc::new(pg_entries::PgEntryRepository(db.clone()));
-    let cipher = Arc::new(XChaChaCipher(keys.clone()));
     let media = MediaService {
-        users: users.clone(),
         entries: entry_repo.clone(),
         media: Arc::new(pg_media::PgMediaRepository(db.clone())),
-        links: Arc::new(pg_media::PgLinkRepository(db.clone())),
         blobs: Arc::new(media_store::FsBlobStore::new(&config.media_dir)),
-        images: Arc::new(media_store::RustImageProcessor),
         fetcher: Arc::new(link_fetcher::SafeFetcher::new()?),
-        cipher: cipher.clone(),
         events: Arc::new(redis.clone()),
-        url_key: derive_label(secret, b"media-url"),
     };
     let entries = EntryService {
-        users: users.clone(),
         entries: entry_repo,
         labels: Arc::new(pg_entries::PgLabelRepository(db.clone())),
-        cipher,
-        index: Arc::new(HmacBlindIndexer(keys)),
         cache: Arc::new(redis.clone()),
         events: Arc::new(redis.clone()),
     };
@@ -70,12 +59,14 @@ pub async fn wire(
     let auth = AuthService {
         users,
         hasher: Arc::new(password::Argon2Hasher::new(4)?),
+        kdf: Arc::new(client_kdf::Argon2ClientKdf),
         sessions: Arc::new(redis.clone()),
         tokens: Arc::new(jwt::JwtTokens::new(secret)?),
         captcha: Arc::new(captcha::AltchaCaptcha::new(secret)),
         mailer,
         public_url: config.public_url.clone(),
         allow_registration: config.allow_registration,
+        prelogin_secret: derive_label(secret, b"prelogin"),
     };
     let auth = Arc::new(auth);
     let admin = AdminService {

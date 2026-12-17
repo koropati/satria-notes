@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::{DomainError, Role, User};
+use super::{DomainError, KdfParams, Role, User, WrappedKeys};
 
 #[async_trait]
 pub trait UserRepository: Send + Sync {
@@ -10,11 +10,27 @@ pub trait UserRepository: Send + Sync {
     async fn create(&self, user: &User) -> Result<(), DomainError>;
     async fn by_email(&self, email: &str) -> Result<Option<User>, DomainError>;
     async fn by_id(&self, id: Uuid) -> Result<Option<User>, DomainError>;
-    async fn set_password(&self, id: Uuid, password_hash: &str) -> Result<(), DomainError>;
+    /// Replaces login credentials; `keys = Some` also replaces the wrapped content key.
+    async fn set_credentials(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        kdf: &KdfParams,
+        keys: Option<&WrappedKeys>,
+    ) -> Result<(), DomainError>;
+    /// First-time key setup; `false` when the account already has keys.
+    async fn init_keys(&self, id: Uuid, keys: &WrappedKeys) -> Result<bool, DomainError>;
+    /// Deletes every entry, label and media row of the user (account reset without recovery).
+    async fn wipe_content(&self, id: Uuid) -> Result<(), DomainError>;
     async fn touch_login(&self, id: Uuid) -> Result<(), DomainError>;
     async fn count(&self) -> Result<i64, DomainError>;
-    /// Per-user HKDF salt (cheap lookup used on every content request).
-    async fn key_salt(&self, id: Uuid) -> Result<Option<Vec<u8>>, DomainError>;
+}
+
+/// The client's password → auth-key derivation, reproduced server-side only to seed accounts
+/// from configuration (`ADMIN_PASSWORD`). Must stay byte-identical to the web client.
+#[async_trait]
+pub trait ClientKdf: Send + Sync {
+    async fn auth_key(&self, password: &str, kdf: &KdfParams) -> Result<Vec<u8>, DomainError>;
 }
 
 #[async_trait]
@@ -47,6 +63,8 @@ pub trait SessionStore: Send + Sync {
     /// Issues a reset token; any previous one for the user stops working.
     async fn issue_reset(&self, user_id: Uuid) -> Result<String, DomainError>;
     async fn consume_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError>;
+    /// Looks a reset token up without using it (the reset page fetches the recovery-wrapped key).
+    async fn peek_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError>;
     /// Short-lived single-use ticket for opening the WebSocket (keeps JWTs out of URLs/logs).
     async fn issue_ws_ticket(&self, user_id: Uuid) -> Result<String, DomainError>;
     async fn consume_ws_ticket(&self, ticket: &str) -> Result<Option<Uuid>, DomainError>;

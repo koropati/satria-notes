@@ -113,7 +113,13 @@ impl EntryRepository for PgEntryRepository {
         .bind(e.updated_at)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| match e {
+            // Ids come from the client (they are part of the ciphertext's associated data).
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                DomainError::Conflict("an entry with this id already exists")
+            }
+            e => db_err(e),
+        })?;
         replace_tokens(&mut tx, e.user_id, e.id, tokens).await?;
         tx.commit().await.map_err(db_err)
     }

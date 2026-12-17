@@ -51,7 +51,9 @@ fn csp(public_url: &str) -> String {
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+        // 'wasm-unsafe-eval' lets the browser compile Argon2id (WebAssembly) for E2EE key
+        // derivation; it does not allow JavaScript eval.
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob:; font-src 'self'; connect-src 'self' {ws}; \
          worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; \
          form-action 'self'; frame-ancestors 'none'"
@@ -100,7 +102,10 @@ mod tests {
     fn csp_allows_own_websocket_only() {
         let c = csp("https://notes.example.com/");
         assert!(c.contains("connect-src 'self' wss://notes.example.com;"));
-        assert!(c.contains("script-src 'self';"), "no inline/eval scripts");
+        assert!(
+            c.contains("script-src 'self' 'wasm-unsafe-eval';"),
+            "no inline scripts or JS eval"
+        );
         assert!(c.contains("frame-ancestors 'none'"));
     }
 }

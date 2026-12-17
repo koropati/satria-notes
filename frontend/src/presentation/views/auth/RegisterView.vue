@@ -32,7 +32,7 @@ async function submit() {
 </script>
 
 <template>
-  <AuthCard title="Buat akun" subtitle="Isi catatanmu dienkripsi sebelum disimpan.">
+  <AuthCard title="Buat akun" subtitle="Catatanmu dienkripsi di perangkat ini sebelum dikirim. Server tidak bisa membacanya.">
     <form class="space-y-4" @submit.prevent="submit">
       <label class="block">
         <span class="mb-1 block text-sm font-medium">Nama</span>
@@ -51,7 +51,7 @@ async function submit() {
       <p v-if="error" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300" role="alert">
         {{ error }}
       </p>
-      <button class="btn-primary w-full" :disabled="busy || !captcha">{{ busy ? 'Mendaftar…' : 'Daftar' }}</button>
+      <button class="btn-primary w-full" :disabled="busy || !captcha">{{ busy ? 'Membuat kunci…' : 'Daftar' }}</button>
     </form>
     <p class="mt-6 text-center text-sm text-stone-500">
       Sudah punya akun?
