@@ -3,6 +3,7 @@ pub mod auth;
 pub mod entries;
 pub mod error;
 pub mod media;
+pub mod web;
 pub mod ws;
 
 use std::sync::Arc;
@@ -17,9 +18,11 @@ use crate::application::admin::AdminService;
 use crate::application::auth::AuthService;
 use crate::application::entries::EntryService;
 use crate::application::media::{MAX_UPLOAD_BYTES, MediaService};
+use crate::domain::DomainError;
 use crate::domain::auth::RateLimiter;
 use crate::infrastructure::realtime::Hub;
 use crate::infrastructure::redis_store::RedisStore;
+use error::ApiError;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -33,6 +36,9 @@ pub struct AppState {
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
     pub secure_cookies: bool,
+    pub public_url: String,
+    /// Built frontend to serve (`STATIC_DIR`); `None` = API only (dev with Vite's server).
+    pub static_dir: Option<std::path::PathBuf>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -95,15 +101,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/admin/users/{id}/reset-password",
             post(admin::reset_password),
-        );
+        )
+        // Unknown API paths are a JSON 404, never the SPA's index.html.
+        .fallback(|| async { ApiError(DomainError::NotFound) });
 
-    Router::new()
+    let public_url = state.public_url.clone();
+    let static_dir = state.static_dir.clone();
+    let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/ws", get(ws::connect))
         .nest("/api/v1", api)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    let app = match static_dir {
+        Some(dir) => web::spa(app, &dir),
+        None => app,
+    };
+    web::harden(app, &public_url).layer(TraceLayer::new_for_http())
 }
 
 /// Liveness is `/healthz` (process up); readiness also checks Postgres and Redis.

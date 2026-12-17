@@ -94,6 +94,8 @@ pub async fn wire(
         hub,
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),
+        public_url: config.public_url.clone(),
+        static_dir: config.static_dir.clone(),
     })
 }
 
