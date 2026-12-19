@@ -7,6 +7,39 @@ export interface User {
   email: string
   name: string
   role: Role
+  /** Bumped on every profile-photo change; `null` = no photo. */
+  avatar_version: number | null
+}
+
+export type UserStatus = 'active' | 'suspended'
+
+/** An account as the admin sees it: metadata only, never content. */
+export interface ManagedUser {
+  id: string
+  email: string
+  name: string
+  role: Role
+  status: UserStatus
+  created_at: string
+  last_login_at: string | null
+  storage_bytes: number
+  /** `false` until the user has chosen a password (pending invitation). */
+  activated: boolean
+}
+
+export interface UserQuery {
+  q?: string
+  role?: Role
+  status?: UserStatus
+}
+
+export interface SystemMetrics {
+  users: { total: number; active: number; suspended: number; admins: number }
+  entries_total: number
+  storage_bytes: number
+  websocket_connections: number
+  health: Record<'database' | 'redis', { ok: boolean; latency_ms: number }>
+  version: string
 }
 
 export type EntryKind = 'note' | 'diary'

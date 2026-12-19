@@ -82,6 +82,11 @@ search_tokens(user_id, token(16), entry_id, PRIMARY KEY(user_id, token, entry_id
 - Suspend / role change / password reset revoke all sessions and reject older JWTs at once.
 - CAPTCHA: ALTCHA v2 (PBKDF2/SHA-256), HMAC-signed, single use. Login, register, forgot.
 - Forgot password: always 202; single-use token in Redis (30 min).
+- Password change: the client proves the current password by unwrapping its key, re-wraps the
+  same key for the new one, and gets a fresh session; every other session is revoked.
+- Invitations: the admin creates an account with no usable password and no keys; the activation
+  link (7 days, single use, also emailed) is a reset link, and the invitee's browser creates the
+  keys ("setup" mode: `reset/info` returns no recovery data). Email changes need the password.
 - Rate limits: auth 10/min/IP + 5/15 min/email, API 300/min/user, uploads 200/h, previews 60/h.
 
 ## API (`/api/v1`, errors as `application/problem+json`, binary fields base64)
@@ -92,7 +97,8 @@ POST auth/prelogin {email} → kdf      auth/register {name,email,auth_key,kdf,k
 POST auth/login {email,auth_key,captcha} → {access_token, user, wrapped_key}
 POST auth/refresh|logout|forgot       auth/reset/info {token}   auth/reset {token,auth_key,kdf,
      wrapped_key+key_check | new_keys}
-GET  me   GET|POST me/keys   POST me/password
+GET|PATCH me {name,email,current_auth_key?}   GET|POST me/keys   POST me/password → tokens
+GET|PUT|DELETE me/avatar (encrypted bytes, ≤512 KB, AAD `users:avatar:{user_id}`)
 GET  entries?kind=&view=active|archived|trash&label=&cursor=&limit=     GET entries/diary?from=&to=
 POST entries {id,kind,title_enc,body_enc,tokens,…}   GET|PATCH|DELETE entries/{id}
      (content PATCH = title_enc+body_enc+tokens+version, 409 on conflict; metadata needs no version)
@@ -103,7 +109,8 @@ POST media (multipart id, entry_id, mime, width, height, original, thumb, captio
 GET  media/{id}/original|thumb (ciphertext, owner only)   PATCH|DELETE media/{id}
 GET  entries/{id}/media      POST link-preview {url} → {title, description, site_name, image, icon}
 POST ws/ticket   GET /ws?ticket=
-GET  admin/users   PATCH|DELETE admin/users/{id}   POST admin/users/{id}/reset-password   GET admin/metrics
+GET  admin/users   POST admin/users/invite {name,email,role} → {user, activation_link}
+PATCH|DELETE admin/users/{id}   POST admin/users/{id}/reset-password   GET admin/metrics
 GET  /healthz   /readyz
 ```
 

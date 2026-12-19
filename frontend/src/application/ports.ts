@@ -6,10 +6,15 @@ import type {
   EntryPatch,
   FeedFilter,
   Label,
+  ManagedUser,
   NewEntry,
   Page,
   RealtimeEvent,
+  Role,
+  SystemMetrics,
   User,
+  UserQuery,
+  UserStatus,
 } from '@/domain/types'
 
 /** A new recovery key is returned exactly when the user must be shown it (once). */
@@ -39,8 +44,38 @@ export interface AuthGateway {
   /** With the recovery key the notes are kept; without it (`null`) they are deleted and a new
    *  recovery key is returned. */
   resetPassword(token: string, password: string, recoveryKey: string | null): Promise<string | null>
+  /** `setup`: the account has no keys yet (invitation), so there is nothing to recover. */
+  resetKind(token: string): Promise<'recover' | 'setup'>
   /** Called when the session can no longer be refreshed (revoked, suspended, expired). */
   onExpired(handler: () => void): void
+}
+
+/** The signed-in user's own account. */
+export interface ProfileGateway {
+  /** A new email needs the current password; the name does not. */
+  update(name: string, email: string, currentPassword?: string): Promise<User>
+  /** Same notes, new password. Other devices are signed out; this one stays signed in. */
+  changePassword(currentPassword: string, newPassword: string): Promise<void>
+  /** Decrypted photo, `null` when none. */
+  avatar(userId: string): Promise<Blob | null>
+  /** Crops, shrinks and encrypts the image; returns the new photo version. */
+  setAvatar(userId: string, image: Blob): Promise<number>
+  removeAvatar(): Promise<void>
+}
+
+export interface Invitation {
+  user: ManagedUser
+  /** Single-use activation link (also emailed), valid 7 days. */
+  link: string
+}
+
+export interface AdminGateway {
+  metrics(): Promise<SystemMetrics>
+  users(query: UserQuery, cursor?: string | null): Promise<Page<ManagedUser>>
+  update(id: string, change: { role?: Role; status?: UserStatus }): Promise<ManagedUser>
+  invite(name: string, email: string, role: Role): Promise<Invitation>
+  sendReset(id: string): Promise<void>
+  remove(id: string): Promise<void>
 }
 
 export interface EntryRepository {
@@ -86,6 +121,8 @@ export interface PreferenceStore {
 
 export interface Services {
   auth: AuthGateway
+  profile: ProfileGateway
+  admin: AdminGateway
   entries: EntryRepository
   labels: LabelRepository
   realtime: RealtimeChannel

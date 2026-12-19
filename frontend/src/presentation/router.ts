@@ -19,6 +19,8 @@ export const router = createRouter({
           component: () => import('./views/NotesView.vue'),
           props: (r) => ({ view: 'active', label: String(r.params.label) }),
         },
+        { path: 'settings', name: 'settings', component: () => import('./views/ProfileView.vue') },
+        { path: 'admin', name: 'admin', component: () => import('./views/AdminView.vue'), meta: { admin: true } },
       ],
     },
     { path: '/login', name: 'login', component: () => import('./views/auth/LoginView.vue'), meta: { guest: true } },
@@ -44,4 +46,5 @@ router.beforeEach(async (to) => {
   const signedIn = session.status === 'authenticated'
   if (to.meta.auth && !signedIn) return { name: 'login', query: to.fullPath !== '/' ? { next: to.fullPath } : {} }
   if (to.meta.guest && signedIn) return { name: 'notes' }
+  if (to.meta.admin && !session.isAdmin) return { name: 'notes' }
 })

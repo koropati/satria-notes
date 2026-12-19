@@ -4,6 +4,7 @@ import { createApp } from 'vue'
 
 import { SERVICES } from '@/application/container'
 import type { Services } from '@/application/ports'
+import { HttpAdminGateway, HttpProfileGateway } from '@/infrastructure/account'
 import { EncryptedEntryRepository, EncryptedLabelRepository, HttpAuthGateway } from '@/infrastructure/api'
 import { HttpClient } from '@/infrastructure/http'
 import { KeyRing } from '@/infrastructure/keyring'
@@ -20,6 +21,8 @@ const keys = new KeyRing()
 
 const services: Services = {
   auth: new HttpAuthGateway(http, keys),
+  profile: new HttpProfileGateway(http, keys),
+  admin: new HttpAdminGateway(http),
   entries: new EncryptedEntryRepository(http, keys),
   labels: new EncryptedLabelRepository(http, keys),
   realtime: new WsRealtimeChannel(http),

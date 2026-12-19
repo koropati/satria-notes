@@ -79,6 +79,36 @@ pub async fn update_user(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct InviteBody {
+    name: String,
+    email: String,
+    role: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct Invited {
+    user: AdminUserDto,
+    /// Single-use, valid 7 days. Shown once to the admin to pass on.
+    activation_link: String,
+}
+
+pub async fn invite(
+    State(s): State<AppState>,
+    AdminUser(admin): AdminUser,
+    ApiJson(b): ApiJson<InviteBody>,
+) -> ApiResult<(StatusCode, Json<Invited>)> {
+    let role = role(b.role.as_deref())?.unwrap_or(Role::User);
+    let (user, activation_link) = s.admin.invite(admin.id, &b.name, &b.email, role).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(Invited {
+            user,
+            activation_link,
+        }),
+    ))
+}
+
 pub async fn reset_password(
     State(s): State<AppState>,
     AdminUser(admin): AdminUser,

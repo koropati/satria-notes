@@ -483,11 +483,14 @@ pub struct ChangePasswordRequest {
     wrapped_key: Vec<u8>,
 }
 
+/// Answers with a fresh session (like login): every other device is signed out.
 pub async fn change_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
     user: AuthUser,
     ApiJson(req): ApiJson<ChangePasswordRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     state
         .limiter
         .hit(&format!("password:{}", user.id), 5, 15 * 60)
@@ -496,10 +499,75 @@ pub async fn change_password(
         auth_key: req.auth_key,
         kdf: req.kdf.into(),
     };
-    state
+    let t = state
         .auth
         .change_password(user.id, &req.current_auth_key, creds, req.wrapped_key)
         .await?;
+    Ok(token_response(&state, &headers, jar, StatusCode::OK, t))
+}
+
+#[derive(Deserialize)]
+pub struct ProfileRequest {
+    name: String,
+    email: String,
+    /// Required only when the email changes.
+    #[serde(default, with = "b64::option")]
+    current_auth_key: Option<Vec<u8>>,
+}
+
+pub async fn update_profile(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<ProfileRequest>,
+) -> Result<axum::Json<UserView>, ApiError> {
+    if req.current_auth_key.is_some() {
+        state
+            .limiter
+            .hit(&format!("password:{}", user.id), 5, 15 * 60)
+            .await?;
+    }
+    Ok(axum::Json(
+        state
+            .auth
+            .update_profile(
+                user.id,
+                &req.name,
+                &req.email,
+                req.current_auth_key.as_deref(),
+            )
+            .await?,
+    ))
+}
+
+/// Raw encrypted bytes (`application/octet-stream`), max 512 KB.
+pub async fn put_avatar(
+    State(state): State<AppState>,
+    user: AuthUser,
+    body: axum::body::Bytes,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let v = state.profile.set_avatar(user.id, &body).await?;
+    Ok(axum::Json(serde_json::json!({ "avatar_version": v })))
+}
+
+pub async fn get_avatar(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    let bytes = state.profile.avatar(user.id).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        bytes,
+    ))
+}
+
+pub async fn delete_avatar(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<StatusCode, ApiError> {
+    state.profile.delete_avatar(user.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

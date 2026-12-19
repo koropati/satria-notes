@@ -23,6 +23,7 @@ struct Row {
     wrapped_key: Option<Vec<u8>>,
     recovery_wrapped_key: Option<Vec<u8>>,
     key_check: Option<Vec<u8>>,
+    avatar_version: Option<i32>,
     created_at: OffsetDateTime,
     last_login_at: Option<OffsetDateTime>,
 }
@@ -53,6 +54,7 @@ impl TryFrom<Row> for User {
                 p: r.kdf_p,
             },
             keys,
+            avatar_version: r.avatar_version,
             created_at: r.created_at,
             last_login_at: r.last_login_at,
         })
@@ -64,7 +66,7 @@ macro_rules! select_user {
         concat!(
             "SELECT id, email, name, password_hash, role::text AS role, status::text AS status, ",
             "kdf_salt, kdf_m, kdf_t, kdf_p, wrapped_key, recovery_wrapped_key, key_check, ",
-            "created_at, last_login_at FROM users WHERE ",
+            "avatar_version, created_at, last_login_at FROM users WHERE ",
             $filter
         )
     };
@@ -193,6 +195,37 @@ impl UserRepository for PgUserRepository {
                 .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)
+    }
+
+    async fn update_profile(&self, id: Uuid, name: &str, email: &str) -> Result<(), DomainError> {
+        let res =
+            sqlx::query("UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1")
+                .bind(id)
+                .bind(name)
+                .bind(email)
+                .execute(&self.0)
+                .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                Err(DomainError::Conflict("email already registered"))
+            }
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
+    async fn set_avatar(&self, id: Uuid, present: bool) -> Result<Option<i32>, DomainError> {
+        let (v,): (Option<i32>,) = sqlx::query_as(
+            "UPDATE users SET avatar_version = CASE WHEN $2 THEN COALESCE(avatar_version, 0) + 1 END,
+                    updated_at = now()
+             WHERE id = $1 RETURNING avatar_version",
+        )
+        .bind(id)
+        .bind(present)
+        .fetch_one(&self.0)
+        .await
+        .map_err(db_err)?;
+        Ok(v)
     }
 
     async fn touch_login(&self, id: Uuid) -> Result<(), DomainError> {

@@ -22,6 +22,10 @@ pub trait UserRepository: Send + Sync {
     async fn init_keys(&self, id: Uuid, keys: &WrappedKeys) -> Result<bool, DomainError>;
     /// Deletes every entry, label and media row of the user (account reset without recovery).
     async fn wipe_content(&self, id: Uuid) -> Result<(), DomainError>;
+    /// `Conflict` when the new email belongs to another account.
+    async fn update_profile(&self, id: Uuid, name: &str, email: &str) -> Result<(), DomainError>;
+    /// `present = true` bumps the photo version and returns it; `false` clears it.
+    async fn set_avatar(&self, id: Uuid, present: bool) -> Result<Option<i32>, DomainError>;
     async fn touch_login(&self, id: Uuid) -> Result<(), DomainError>;
     async fn count(&self) -> Result<i64, DomainError>;
 }
@@ -60,8 +64,9 @@ pub trait SessionStore: Send + Sync {
     async fn revoke_all(&self, user_id: Uuid) -> Result<(), DomainError>;
     /// Access tokens with `iat` below this (unix seconds) are rejected.
     async fn min_iat(&self, user_id: Uuid) -> Result<Option<i64>, DomainError>;
-    /// Issues a reset token; any previous one for the user stops working.
-    async fn issue_reset(&self, user_id: Uuid) -> Result<String, DomainError>;
+    /// Issues a reset (or invitation) token valid for `ttl_secs`; any previous one for the
+    /// user stops working.
+    async fn issue_reset(&self, user_id: Uuid, ttl_secs: u64) -> Result<String, DomainError>;
     async fn consume_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError>;
     /// Looks a reset token up without using it (the reset page fetches the recovery-wrapped key).
     async fn peek_reset(&self, token: &str) -> Result<Option<Uuid>, DomainError>;

@@ -15,6 +15,9 @@ use crate::domain::auth::{
 use crate::domain::{DomainError, KdfParams, Role, User, UserStatus, WrappedKeys};
 
 const CAPTCHA_REPLAY_TTL: u64 = 15 * 60;
+const RESET_TTL_SECS: u64 = 30 * 60;
+/// Invitations wait for the invitee to open the link; they are single-use like resets.
+pub const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 const AUTH_KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 const KEY_CHECK_LEN: usize = 32;
@@ -29,6 +32,7 @@ pub struct UserView {
     pub role: &'static str,
     /// `false` until the client has generated keys (seeded admin before first login).
     pub has_keys: bool,
+    pub avatar_version: Option<i32>,
 }
 
 impl From<&User> for UserView {
@@ -39,6 +43,7 @@ impl From<&User> for UserView {
             name: u.name.clone(),
             role: u.role.as_str(),
             has_keys: u.keys.is_some(),
+            avatar_version: u.avatar_version,
         }
     }
 }
@@ -223,6 +228,7 @@ impl AuthService {
             status: UserStatus::Active,
             kdf: creds.kdf,
             keys: Some(keys),
+            avatar_version: None,
             created_at: OffsetDateTime::now_utc(),
             last_login_at: None,
         };
@@ -328,27 +334,22 @@ impl AuthService {
         }
     }
 
-    /// New password, same content key (re-wrapped by the client). Other sessions are signed out.
+    /// New password, same content key (re-wrapped by the client). Every session is revoked and
+    /// a fresh one is returned, so only this device stays signed in.
     pub async fn change_password(
         &self,
         user_id: Uuid,
         current_auth_key: &[u8],
         creds: Credentials,
         wrapped_key: Vec<u8>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<AuthTokens, DomainError> {
         validate_credentials(&creds)?;
         validate_wrapped(&wrapped_key)?;
         let user = self.user(user_id).await?;
-        let Some(keys) = user.keys else {
+        let Some(keys) = user.keys.clone() else {
             return Err(invalid("set up encryption before changing the password"));
         };
-        if !self
-            .hasher
-            .verify(&secret(current_auth_key), Some(&user.password_hash))
-            .await?
-        {
-            return Err(DomainError::InvalidCredentials);
-        }
+        self.verify_current(&user, current_auth_key).await?;
         let keys = WrappedKeys {
             wrapped_key,
             ..keys
@@ -357,7 +358,41 @@ impl AuthService {
         self.users
             .set_credentials(user_id, &hash, &creds.kdf, Some(&keys))
             .await?;
-        self.sessions.revoke_all(user_id).await
+        self.sessions.revoke_all(user_id).await?;
+        self.start_session(&self.user(user_id).await?).await
+    }
+
+    async fn verify_current(&self, user: &User, auth_key: &[u8]) -> Result<(), DomainError> {
+        if self
+            .hasher
+            .verify(&secret(auth_key), Some(&user.password_hash))
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(DomainError::InvalidCredentials)
+        }
+    }
+
+    /// Name can change freely; a new email (the login identity) needs the current password.
+    pub async fn update_profile(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        email: &str,
+        current_auth_key: Option<&[u8]>,
+    ) -> Result<UserView, DomainError> {
+        let name = validate_name(name)?;
+        let email = normalize_email(email)?;
+        let user = self.user(user_id).await?;
+        if email != user.email {
+            let key = current_auth_key
+                .ok_or_else(|| invalid("enter your current password to change the email"))?;
+            self.verify_current(&user, key).await?;
+        }
+        self.users.update_profile(user_id, &name, &email).await?;
+        tracing::info!(user = %user_id, email_changed = email != user.email, "profile updated");
+        self.me(user_id).await
     }
 
     /// Always succeeds from the caller's view (no account enumeration). The email is sent in
@@ -376,30 +411,72 @@ impl AuthService {
         self.send_reset(&user).await
     }
 
-    /// Also used by the admin "trigger password reset" action.
-    pub async fn send_reset(&self, user: &User) -> Result<(), DomainError> {
-        let token = self.sessions.issue_reset(user.id).await?;
-        let link = format!(
+    async fn reset_link(&self, user_id: Uuid, ttl_secs: u64) -> Result<String, DomainError> {
+        let token = self.sessions.issue_reset(user_id, ttl_secs).await?;
+        Ok(format!(
             "{}/reset-password?token={token}",
             self.public_url.trim_end_matches('/')
-        );
+        ))
+    }
+
+    /// In the background, so response time reveals nothing and SMTP hiccups do not fail the call.
+    fn mail(&self, to: &str, subject: &'static str, body: String) {
+        let mailer = Arc::clone(&self.mailer);
+        let to = to.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = mailer.send(&to, subject, &body).await {
+                tracing::error!(error = %e, subject, "email failed");
+            }
+        });
+    }
+
+    /// Also used by the admin "trigger password reset" action.
+    pub async fn send_reset(&self, user: &User) -> Result<(), DomainError> {
+        let link = self.reset_link(user.id, RESET_TTL_SECS).await?;
         let body = format!(
             "Hi {},\n\nUse this link within 30 minutes to set a new password:\n{link}\n\n\
              Your notes are end-to-end encrypted: keep your recovery key at hand to keep them.\n\
              If you did not ask for this, ignore this email; your password stays the same.\n",
             user.name
         );
-        let mailer = Arc::clone(&self.mailer);
-        let to = user.email.clone();
-        tokio::spawn(async move {
-            if let Err(e) = mailer
-                .send(&to, "Reset your Satria Notes password", &body)
-                .await
-            {
-                tracing::error!(error = %e, "password reset email failed");
-            }
-        });
+        self.mail(&user.email, "Reset your Satria Notes password", body);
         Ok(())
+    }
+
+    /// Admin-created account. It has no usable password and no keys until the invitee opens the
+    /// returned link (also emailed) and picks a password; their browser then creates the keys.
+    pub async fn invite(
+        &self,
+        name: &str,
+        email: &str,
+        role: Role,
+    ) -> Result<(User, String), DomainError> {
+        let user = User {
+            id: Uuid::now_v7(),
+            email: normalize_email(email)?,
+            name: validate_name(name)?,
+            password_hash: self
+                .hasher
+                .hash(&secret(&rand::random::<[u8; AUTH_KEY_LEN]>()))
+                .await?,
+            role,
+            status: UserStatus::Active,
+            kdf: KdfParams::with_salt(rand::random::<[u8; SALT_LEN]>().to_vec()),
+            keys: None,
+            avatar_version: None,
+            created_at: OffsetDateTime::now_utc(),
+            last_login_at: None,
+        };
+        self.users.create(&user).await?;
+        let link = self.reset_link(user.id, INVITE_TTL_SECS).await?;
+        let body = format!(
+            "Hi {},\n\nAn account on Satria Notes was created for you. Open this link within \
+             7 days to choose your password:\n{link}\n\n\
+             Your notes will be end-to-end encrypted. You will get a recovery key: keep it safe.\n",
+            user.name
+        );
+        self.mail(&user.email, "Your Satria Notes account", body);
+        Ok((user, link))
     }
 
     async fn reset_user(&self, token: &str) -> Result<User, DomainError> {
@@ -494,6 +571,7 @@ impl AuthService {
             status: UserStatus::Active,
             kdf,
             keys: None,
+            avatar_version: None,
             created_at: OffsetDateTime::now_utc(),
             last_login_at: None,
         };
@@ -570,6 +648,27 @@ mod tests {
         }
         async fn wipe_content(&self, _: Uuid) -> Result<(), DomainError> {
             Ok(())
+        }
+        async fn update_profile(
+            &self,
+            id: Uuid,
+            name: &str,
+            email: &str,
+        ) -> Result<(), DomainError> {
+            let mut m = self.0.lock().unwrap();
+            if m.values().any(|u| u.email == email && u.id != id) {
+                return Err(DomainError::Conflict("email already registered"));
+            }
+            let u = m.get_mut(&id).unwrap();
+            u.name = name.into();
+            u.email = email.into();
+            Ok(())
+        }
+        async fn set_avatar(&self, id: Uuid, present: bool) -> Result<Option<i32>, DomainError> {
+            let mut m = self.0.lock().unwrap();
+            let u = m.get_mut(&id).unwrap();
+            u.avatar_version = present.then(|| u.avatar_version.unwrap_or(0) + 1);
+            Ok(u.avatar_version)
         }
         async fn touch_login(&self, _: Uuid) -> Result<(), DomainError> {
             Ok(())
@@ -649,7 +748,7 @@ mod tests {
         async fn min_iat(&self, _: Uuid) -> Result<Option<i64>, DomainError> {
             Ok(None)
         }
-        async fn issue_reset(&self, user_id: Uuid) -> Result<String, DomainError> {
+        async fn issue_reset(&self, user_id: Uuid, _: u64) -> Result<String, DomainError> {
             let t = format!("reset-{user_id}");
             self.resets.lock().unwrap().insert(t.clone(), user_id);
             Ok(t)
@@ -925,7 +1024,7 @@ mod tests {
     async fn reset_without_recovery_key_wipes_and_sets_new_keys() {
         let h = harness(true);
         let id = registered(&h, "a@x.com").await;
-        let token = h.sessions.issue_reset(id).await.unwrap();
+        let token = h.sessions.issue_reset(id, 60).await.unwrap();
         let mode = ResetMode::Wipe { keys: keys(70) };
         h.svc
             .reset_password(&token, creds("fresh-pass"), mode)

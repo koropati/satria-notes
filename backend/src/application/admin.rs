@@ -22,6 +22,7 @@ pub struct AdminUserDto {
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_login_at: Option<OffsetDateTime>,
     pub storage_bytes: i64,
+    pub activated: bool,
 }
 
 impl From<UserSummary> for AdminUserDto {
@@ -35,6 +36,7 @@ impl From<UserSummary> for AdminUserDto {
             created_at: u.created_at,
             last_login_at: u.last_login_at,
             storage_bytes: u.storage_bytes,
+            activated: u.activated,
         }
     }
 }
@@ -139,6 +141,26 @@ impl AdminService {
             .await?
             .map(Into::into)
             .ok_or(DomainError::NotFound)
+    }
+
+    /// Creates the account and returns it with its activation link (also emailed), so the
+    /// admin can hand it over directly when email is not configured.
+    pub async fn invite(
+        &self,
+        admin_id: Uuid,
+        name: &str,
+        email: &str,
+        role: Role,
+    ) -> Result<(AdminUserDto, String), DomainError> {
+        let (user, link) = self.auth.invite(name, email, role).await?;
+        tracing::info!(%admin_id, user = %user.id, role = role.as_str(), "admin invited user");
+        let dto = self
+            .users
+            .summary(user.id)
+            .await?
+            .map(Into::into)
+            .ok_or(DomainError::NotFound)?;
+        Ok((dto, link))
     }
 
     pub async fn trigger_reset(&self, admin_id: Uuid, id: Uuid) -> Result<(), DomainError> {

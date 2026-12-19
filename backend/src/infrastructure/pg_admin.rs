@@ -19,6 +19,7 @@ struct SummaryRow {
     created_at: OffsetDateTime,
     last_login_at: Option<OffsetDateTime>,
     storage_bytes: i64,
+    activated: bool,
 }
 
 impl TryFrom<SummaryRow> for UserSummary {
@@ -34,12 +35,13 @@ impl TryFrom<SummaryRow> for UserSummary {
             created_at: r.created_at,
             last_login_at: r.last_login_at,
             storage_bytes: r.storage_bytes,
+            activated: r.activated,
         })
     }
 }
 
 const SELECT: &str = "SELECT u.id, u.email, u.name, u.role::text AS role, u.status::text AS status, \
-    u.created_at, u.last_login_at, \
+    u.created_at, u.last_login_at, u.wrapped_key IS NOT NULL AS activated, \
     COALESCE((SELECT sum(m.size_bytes) FROM media m WHERE m.user_id = u.id), 0)::bigint AS storage_bytes \
     FROM users u WHERE TRUE";
 

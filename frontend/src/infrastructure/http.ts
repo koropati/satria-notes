@@ -35,19 +35,21 @@ export class HttpClient {
     return `${this.base}${path}`
   }
 
-  private headers(json: boolean): Record<string, string> {
+  private headers(contentType: string | null): Record<string, string> {
     const h: Record<string, string> = { Accept: 'application/json', 'X-Client-Id': this.clientId }
-    if (json) h['Content-Type'] = 'application/json'
+    if (contentType) h['Content-Type'] = contentType
     if (this.token) h.Authorization = `Bearer ${this.token}`
     return h
   }
 
+  /** Bytes are sent as-is (encrypted blobs); anything else as JSON. */
   private async send(method: string, path: string, body?: unknown): Promise<Response> {
+    const raw = body instanceof Uint8Array
     try {
       return await this.fetchImpl(this.url(path), {
         method,
-        headers: this.headers(body !== undefined),
-        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: this.headers(body === undefined ? null : raw ? 'application/octet-stream' : 'application/json'),
+        body: body === undefined ? undefined : raw ? (body as Uint8Array<ArrayBuffer>) : JSON.stringify(body),
         credentials: 'include',
       })
     } catch {
@@ -55,13 +57,25 @@ export class HttpClient {
     }
   }
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async authed(method: string, path: string, body?: unknown): Promise<Response> {
     let res = await this.send(method, path, body)
     if (res.status === 401 && !path.startsWith('/api/v1/auth/')) {
       if (await this.refresh()) res = await this.send(method, path, body)
       else this.expire()
     }
-    return HttpClient.parse<T>(res)
+    return res
+  }
+
+  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return HttpClient.parse<T>(await this.authed(method, path, body))
+  }
+
+  /** Raw response body; `null` on 404. */
+  async bytes(path: string): Promise<Uint8Array<ArrayBuffer> | null> {
+    const res = await this.authed('GET', path)
+    if (res.status === 404) return null
+    if (!res.ok) await HttpClient.parse(res)
+    return new Uint8Array(await res.arrayBuffer())
   }
 
   static async parse<T>(res: Response): Promise<T> {

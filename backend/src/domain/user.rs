@@ -93,6 +93,8 @@ pub struct User {
     pub kdf: KdfParams,
     /// `None` until the client has set up encryption (seeded admin before first login).
     pub keys: Option<WrappedKeys>,
+    /// Bumped on every profile-photo change (`None` = no photo); lets clients cache by version.
+    pub avatar_version: Option<i32>,
     pub created_at: OffsetDateTime,
     pub last_login_at: Option<OffsetDateTime>,
 }

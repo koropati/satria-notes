@@ -40,27 +40,33 @@ import {
 import type { HttpClient } from './http'
 import type { KeyRing } from './keyring'
 
-const API = '/api/v1'
+export const API = '/api/v1'
 const te = new TextEncoder()
 const td = new TextDecoder()
 
-interface KdfWire {
+export interface KdfWire {
   salt: string
   m: number
   t: number
   p: number
 }
 
-const kdfFromWire = (k: KdfWire): Kdf => ({ salt: fromB64(k.salt), m: k.m, t: k.t, p: k.p })
-const kdfToWire = (k: Kdf): KdfWire => ({ salt: toB64(k.salt), m: k.m, t: k.t, p: k.p })
+export const kdfFromWire = (k: KdfWire): Kdf => ({ salt: fromB64(k.salt), m: k.m, t: k.t, p: k.p })
+export const kdfToWire = (k: Kdf): KdfWire => ({ salt: toB64(k.salt), m: k.m, t: k.t, p: k.p })
 
-interface TokenWire {
+export interface TokenWire {
   access_token: string
   user: User & { has_keys: boolean }
   wrapped_key: string | null
 }
 
-const user = (u: TokenWire['user']): User => ({ id: u.id, email: u.email, name: u.name, role: u.role })
+export const user = (u: User): User => ({
+  id: u.id,
+  email: u.email,
+  name: u.name,
+  role: u.role,
+  avatar_version: u.avatar_version ?? null,
+})
 
 export class HttpAuthGateway implements AuthGateway {
   constructor(
@@ -177,6 +183,15 @@ export class HttpAuthGateway implements AuthGateway {
       new_keys: account.keys,
     })
     return account.recoveryKey
+  }
+
+  async resetKind(token: string): Promise<'recover' | 'setup'> {
+    const info = await this.http.request<{ recovery_wrapped_key: string | null }>(
+      'POST',
+      `${API}/auth/reset/info`,
+      { token },
+    )
+    return info.recovery_wrapped_key ? 'recover' : 'setup'
   }
 
   onExpired(handler: () => void) {

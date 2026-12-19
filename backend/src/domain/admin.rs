@@ -27,6 +27,8 @@ pub struct UserSummary {
     pub created_at: OffsetDateTime,
     pub last_login_at: Option<OffsetDateTime>,
     pub storage_bytes: i64,
+    /// `false` until the user has set a password and keys (pending invitation, fresh seed).
+    pub activated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

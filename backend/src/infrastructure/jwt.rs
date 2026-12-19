@@ -81,6 +81,7 @@ mod tests {
             status: UserStatus::Active,
             kdf: crate::domain::KdfParams::with_salt(vec![0; 16]),
             keys: None,
+            avatar_version: None,
             created_at: OffsetDateTime::now_utc(),
             last_login_at: None,
         }
