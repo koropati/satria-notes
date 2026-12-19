@@ -13,7 +13,6 @@ use crate::domain::entry::SearchCache;
 use crate::domain::events::{Event, EventBus};
 
 pub const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
-const RESET_TTL_SECS: u64 = 30 * 60;
 pub const WS_TICKET_TTL_SECS: u64 = 30;
 /// A rotated token replayed within this window is a lost race between tabs, not theft:
 /// reject it without revoking the family (the other tab already set the new cookie).
@@ -224,7 +223,7 @@ impl SessionStore for RedisStore {
             .map_err(redis_err)
     }
 
-    async fn issue_reset(&self, user_id: Uuid) -> Result<String, DomainError> {
+    async fn issue_reset(&self, user_id: Uuid, ttl_secs: u64) -> Result<String, DomainError> {
         let token = new_token();
         let h = digest(&token);
         let mut con = self.con.clone();
@@ -240,12 +239,12 @@ impl SessionStore for RedisStore {
         if let Some(prev) = previous {
             pipe.del(self.key(&format!("reset:{prev}"))).ignore();
         }
-        pipe.expire(&slot, RESET_TTL_SECS as i64)
+        pipe.expire(&slot, ttl_secs as i64)
             .ignore()
             .set_ex(
                 self.key(&format!("reset:{h}")),
                 user_id.to_string(),
-                RESET_TTL_SECS,
+                ttl_secs,
             )
             .ignore()
             .query_async::<()>(&mut con)

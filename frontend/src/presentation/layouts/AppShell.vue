@@ -10,10 +10,12 @@ import {
   Plus,
   Rows3,
   Search,
+  Settings,
   StickyNote,
   Sun,
   Tag,
   Trash2,
+  Users,
 } from '@lucide/vue'
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
@@ -27,6 +29,7 @@ import CommandPalette from '../components/CommandPalette.vue'
 import LabelManager from '../components/LabelManager.vue'
 import NoteEditor from '../components/NoteEditor.vue'
 import SyncBadge from '../components/SyncBadge.vue'
+import UserAvatar from '../components/UserAvatar.vue'
 import { useClickOutside, useShortcuts } from '../composables/dom'
 
 const session = useSessionStore()
@@ -116,6 +119,9 @@ const activeClass = '!bg-accent-100 !text-stone-900 dark:!bg-accent-700/30 dark:
         <RouterLink v-for="n in nav.slice(1)" :key="n.label" :to="n.to" :class="linkClass" :active-class="activeClass" :title="n.label">
           <component :is="n.icon" class="size-5 shrink-0" /><span v-if="!collapsed">{{ n.label }}</span>
         </RouterLink>
+        <RouterLink v-if="session.isAdmin" :to="{ name: 'admin' }" :class="linkClass" :active-class="activeClass" title="Kelola pengguna">
+          <Users class="size-5 shrink-0" /><span v-if="!collapsed">Kelola pengguna</span>
+        </RouterLink>
       </nav>
     </aside>
 
@@ -143,19 +149,28 @@ const activeClass = '!bg-accent-100 !text-stone-900 dark:!bg-accent-700/30 dark:
           </button>
           <div ref="menu" class="relative">
             <button
-              class="grid size-9 place-items-center rounded-full bg-accent-500 text-sm font-semibold text-white"
+              class="rounded-full"
               :aria-label="`Akun ${session.user?.name ?? ''}`"
               aria-haspopup="menu"
               :aria-expanded="menuOpen"
               @click="menuOpen = !menuOpen"
             >
-              {{ session.user?.name.slice(0, 1).toUpperCase() }}
+              <UserAvatar />
             </button>
             <div v-if="menuOpen" class="popover top-11 right-0 w-64" role="menu">
-              <div class="px-2 py-2">
-                <p class="truncate text-sm font-medium">{{ session.user?.name }}</p>
-                <p class="truncate text-xs text-stone-500">{{ session.user?.email }}</p>
+              <div class="flex items-center gap-3 px-2 py-2">
+                <UserAvatar size="size-10 text-base" />
+                <div class="min-w-0">
+                  <p class="truncate text-sm font-medium">{{ session.user?.name }}</p>
+                  <p class="truncate text-xs text-stone-500">{{ session.user?.email }}</p>
+                </div>
               </div>
+              <RouterLink :to="{ name: 'settings' }" class="btn-ghost w-full justify-start" role="menuitem" @click="menuOpen = false">
+                <Settings class="size-4" /> Profil &amp; keamanan
+              </RouterLink>
+              <RouterLink v-if="session.isAdmin" :to="{ name: 'admin' }" class="btn-ghost w-full justify-start" role="menuitem" @click="menuOpen = false">
+                <Users class="size-4" /> Kelola pengguna
+              </RouterLink>
               <p class="px-2 pt-2 pb-1 text-xs font-medium text-stone-500">Tema</p>
               <div class="grid grid-cols-3 gap-1 px-1">
                 <button

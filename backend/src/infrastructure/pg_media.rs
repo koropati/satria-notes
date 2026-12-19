@@ -155,7 +155,9 @@ impl MediaRepository for PgMediaRepository {
     async fn known_keys(&self, keys: &[String]) -> Result<Vec<String>, DomainError> {
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT k FROM unnest($1::text[]) AS k
-             WHERE EXISTS (SELECT 1 FROM media WHERE storage_key = k OR thumb_key = k)",
+             WHERE EXISTS (SELECT 1 FROM media WHERE storage_key = k OR thumb_key = k)
+                OR (k LIKE '%/avatar.bin' AND EXISTS (SELECT 1 FROM users u
+                    WHERE u.id::text = split_part(k, '/', 1) AND u.avatar_version IS NOT NULL))",
         )
         .bind(keys.to_vec())
         .fetch_all(&self.0)

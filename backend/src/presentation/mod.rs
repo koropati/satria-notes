@@ -18,6 +18,7 @@ use crate::application::admin::AdminService;
 use crate::application::auth::AuthService;
 use crate::application::entries::EntryService;
 use crate::application::media::{MAX_UPLOAD_BYTES, MediaService};
+use crate::application::profile::{MAX_AVATAR_BYTES, ProfileService};
 use crate::domain::DomainError;
 use crate::domain::auth::RateLimiter;
 use crate::infrastructure::realtime::Hub;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub admin: Arc<AdminService>,
     pub entries: Arc<EntryService>,
     pub media: Arc<MediaService>,
+    pub profile: Arc<ProfileService>,
     pub hub: Arc<Hub>,
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
@@ -52,7 +54,14 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/forgot", post(auth::forgot_password))
         .route("/auth/reset", post(auth::reset_password))
         .route("/auth/reset/info", post(auth::reset_info))
-        .route("/me", get(auth::me))
+        .route("/me", get(auth::me).patch(auth::update_profile))
+        .route(
+            "/me/avatar",
+            get(auth::get_avatar)
+                .put(auth::put_avatar)
+                .delete(auth::delete_avatar)
+                .layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
+        )
         .route("/me/keys", get(auth::my_keys).post(auth::init_keys))
         .route("/me/password", post(auth::change_password))
         .route("/entries", get(entries::list).post(entries::create))
@@ -90,6 +99,7 @@ pub fn router(state: AppState) -> Router {
         .route("/link-preview", post(media::preview))
         .route("/admin/metrics", get(admin::metrics))
         .route("/admin/users", get(admin::list_users))
+        .route("/admin/users/invite", post(admin::invite))
         .route(
             "/admin/users/{id}",
             axum::routing::patch(admin::update_user).delete(admin::delete_user),

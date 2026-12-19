@@ -42,10 +42,16 @@ pub async fn wire(
     let secret = config.jwt_secret.as_bytes();
     let users = Arc::new(pg_users::PgUserRepository(db.clone()));
     let entry_repo = Arc::new(pg_entries::PgEntryRepository(db.clone()));
+    let blobs: Arc<dyn crate::domain::media::BlobStore> =
+        Arc::new(media_store::FsBlobStore::new(&config.media_dir));
+    let profile = crate::application::profile::ProfileService {
+        users: users.clone(),
+        blobs: blobs.clone(),
+    };
     let media = MediaService {
         entries: entry_repo.clone(),
         media: Arc::new(pg_media::PgMediaRepository(db.clone())),
-        blobs: Arc::new(media_store::FsBlobStore::new(&config.media_dir)),
+        blobs,
         fetcher: Arc::new(link_fetcher::SafeFetcher::new()?),
         events: Arc::new(redis.clone()),
     };
@@ -82,6 +88,7 @@ pub async fn wire(
         admin: Arc::new(admin),
         entries: Arc::new(entries),
         media: Arc::new(media),
+        profile: Arc::new(profile),
         hub,
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),

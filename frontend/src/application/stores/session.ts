@@ -76,6 +76,7 @@ export const useSessionStore = defineStore('session', () => {
     unlock,
     logout,
     resetPassword,
+    resetKind: auth.resetKind.bind(auth),
     acknowledgeRecoveryKey: () => (recoveryKey.value = null),
     forgotPassword: auth.forgotPassword.bind(auth),
     captchaUrl: auth.captchaUrl,
