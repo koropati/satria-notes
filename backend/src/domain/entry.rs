@@ -1,5 +1,5 @@
-//! Notes and diary entries. The repository only ever sees ciphertext (`StoredEntry`); the
-//! application layer encrypts/decrypts at its boundary.
+//! Notes and diary entries. Title and body arrive encrypted by the client and are stored as
+//! opaque bytes; only scheduling metadata (kind, date, pin/archive/trash, colour) is plaintext.
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime};
@@ -29,37 +29,6 @@ impl EntryKind {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BodyFormat {
-    #[default]
-    Text,
-    Markdown,
-    Checklist,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChecklistItem {
-    #[serde(default = "Uuid::now_v7")]
-    pub id: Uuid,
-    pub text: String,
-    #[serde(default)]
-    pub checked: bool,
-}
-
-/// Everything sensitive about an entry body; stored as one encrypted JSON blob.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct EntryContent {
-    #[serde(default)]
-    pub format: BodyFormat,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub items: Vec<ChecklistItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mood: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -34,7 +34,10 @@ async fn spa_static_files_headers_and_api_404(db: PgPool) {
     let h = res.headers().clone();
     assert_eq!(h[header::CACHE_CONTROL], "no-cache");
     let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
-    assert!(csp.contains("script-src 'self';") && csp.contains("frame-ancestors 'none'"));
+    assert!(
+        csp.contains("script-src 'self' 'wasm-unsafe-eval';")
+            && csp.contains("frame-ancestors 'none'")
+    );
     assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(
         h["strict-transport-security"],
@@ -64,13 +67,13 @@ async fn spa_static_files_headers_and_api_404(db: PgPool) {
     let br = get("/", Some("br")).await.unwrap();
     assert_eq!(br.headers()[header::CONTENT_ENCODING], "br");
 
-    // A handler's own CSP (media sandbox) is not overwritten.
+    // Media needs a session (E2EE: ciphertext only for its owner), never the SPA fallback.
     let media = get(
-        "/api/v1/media/00000000-0000-0000-0000-000000000000/thumb?exp=1&sig=x",
+        "/api/v1/media/00000000-0000-0000-0000-000000000000/thumb",
         None,
     )
     .await
     .unwrap();
-    assert_eq!(media.status(), 403);
+    assert_eq!(media.status(), 401);
     let _ = std::fs::remove_dir_all(dir);
 }

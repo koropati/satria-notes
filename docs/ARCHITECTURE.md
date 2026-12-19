@@ -1,108 +1,120 @@
 # Architecture
 
-Self-hosted notes & personal diary. Rust (axum) backend, React + TypeScript PWA frontend
-(packaged with Tauri v2 for desktop/mobile), PostgreSQL 17, Valkey (Redis protocol).
+Self-hosted notes & personal diary with **end-to-end encryption**. Rust (axum) backend, Vue 3 +
+TypeScript PWA frontend (Tauri v2 later), PostgreSQL 17, Valkey (Redis protocol).
 
 ## Layers (single crate, `backend/src/`)
 
 | Layer | Contains | May depend on |
 |---|---|---|
-| `domain/` | entities, value objects, `DomainError`, traits (repositories, `Cipher`, `BlindIndexer`, `BlobStore`, `Mailer`, `EventBus`, `Cache`, `LinkFetcher`) | nothing framework-specific |
-| `application/` | use cases, DTOs, encrypt/decrypt boundary | `domain` |
-| `infrastructure/` | sqlx repositories, Redis adapters, crypto, mailer (lettre), SSRF-safe link fetcher, media processing, filesystem blob store | `domain` |
+| `domain/` | entities, value objects, `DomainError`, ports (repositories, `ClientKdf`, `BlobStore`, `Mailer`, `EventBus`, `SearchCache`, `LinkFetcher`, …) | nothing framework-specific |
+| `application/` | use cases, DTOs, size/ownership/version rules on opaque ciphertext | `domain` |
+| `infrastructure/` | sqlx repositories, Redis adapters, Argon2id, JWT, ALTCHA, mailer, SSRF-safe fetcher, filesystem blob store | `domain` |
 | `presentation/` | axum routes/handlers, WebSocket hub, middleware (auth, RBAC, rate limit, security headers), problem+json errors | `application` |
 
-Wiring happens once in `main.rs` with `Arc<dyn Trait>`.
+Wiring happens once in `lib.rs::wire` with `Arc<dyn Trait>`.
 
-## Database (PostgreSQL 17)
+## End-to-end encryption
 
-Every `*_enc` column is `BYTEA` = `ver(1) ‖ nonce(24) ‖ ciphertext ‖ tag(16)`.
+The server never receives a password, a key that can read content, or plaintext. Everything
+below is computed in the browser (`frontend/src/infrastructure/crypto.ts`).
 
 ```
-users(id, email CITEXT UNIQUE, name, password_hash, role admin|user, status active|suspended,
-      key_salt BYTEA(32), created_at, updated_at, last_login_at)
-entries(id UUIDv7, user_id → users CASCADE, kind note|diary, title_enc, body_enc,
-        color, pinned, archived, trashed_at, entry_date DATE (diary), version INT, created_at, updated_at)
-  -- body = encrypted JSON {format: text|markdown|checklist, text?, items?[{id,text,checked}], mood?}
-labels(id, user_id, name_enc, name_bidx BYTEA(16), UNIQUE(user_id, name_bidx))
-entry_labels(entry_id, label_id)
-media(id, user_id, entry_id, mime, size_bytes, width, height, storage_key, thumb_key, caption_enc)
-link_previews(id, entry_id, url_enc, meta_enc, image_media_id, favicon_media_id, status)
-search_tokens(user_id, token BYTEA(16), entry_id, PRIMARY KEY(user_id, token, entry_id))
+master   = Argon2id(password, kdf_salt, m=64 MiB, t=3, p=1)            (Web Worker, hash-wasm)
+auth     = HKDF-SHA256(master, info "satria-notes/v1/auth")          → sent instead of the password
+kek      = HKDF-SHA256(master, info "satria-notes/v1/wrap")          → never leaves the device
+user_key = random 64 bytes = enc (AES-256-GCM) ‖ idx (HMAC-SHA256)
+wrapped_key          = AES-GCM(kek, user_key)                         ┐
+recovery_wrapped_key = AES-GCM(HKDF(recovery_key, "…/recovery"), user_key) ├ stored on the server
+key_check            = HMAC(idx, "satria-notes/v1/key-check")          ┘
 ```
 
-Checklists live inside the encrypted body (an encrypted blob cannot be queried as JSONB).
-
-## Encryption
-
-- `ENCRYPTION_MASTER_KEY` (32 bytes, base64) + per-user random `key_salt`:
-  - `enc_key = HKDF-SHA256(salt, master, "notes/v1/enc")`
-  - `idx_key = HKDF-SHA256(salt, master, "notes/v1/bidx")`
-- XChaCha20-Poly1305, random 192-bit nonce per field, AAD = `table:column:row_id`.
-- Keys are not derived from the password, so password reset never loses data.
-- Media files on disk are encrypted with the same per-user key.
-- Scope: protects DB dumps, backups and disk. It is **not** end-to-end encryption: whoever
-  controls the server and its `.env` can decrypt. No API exposes one user's content to another,
-  admins included.
-- Rule: no plaintext user content in Redis (cache, pub/sub, sessions).
+- **Server side:** `password_hash = Argon2id(auth)`. A database dump still requires brute-forcing
+  Argon2id twice, and even then yields only the auth key, not the content key.
+- **Fields:** AES-256-GCM, random 96-bit IV, envelope `version(1) ‖ iv(12) ‖ ct+tag`,
+  AAD `table:column:row_id` (the client chooses row ids, so ciphertext cannot be moved between
+  rows or columns). Entry body = encrypted JSON `{format, text, items[], mood}`.
+- **On the device:** after login the user key is imported as **non-extractable** CryptoKeys and
+  kept in IndexedDB until logout ("stay unlocked"). A session without a cached key shows an unlock
+  screen (password → re-derive → unwrap).
+- **Recovery key:** 32 random bytes shown once (Crockford base32, `XXXX-XXXX-…`) after sign-up or
+  first login. A password reset with it re-wraps the same user key; the server checks
+  `key_check` before using the reset token, so a typo cannot orphan the notes. Without it the
+  reset explicitly wipes all entries, labels and files and issues new keys.
+- **Admin seed:** `ADMIN_*` accounts are created server-side with the same KDF
+  (`infrastructure/client_kdf.rs`, shared test vector with the web client) and no keys; the
+  browser generates the keys and shows the recovery key on first login.
+- **What the server still sees (metadata):** account email/name, entry kind, diary dates,
+  pin/archive/trash flags, colour, timestamps, sizes, label assignment, media dimensions/type,
+  search-token equality (which entries share a word, not which word), and, transiently, URLs
+  sent to the link-preview endpoint (fetched, returned, never stored or logged).
+- **Rule:** no plaintext user content anywhere server-side: database, Redis, logs, disk.
 
 ### Blind index search
 
-NFKC → lowercase → strip diacritics → words; tokens = word + edge prefixes (3..=12 chars);
-stored as `HMAC-SHA256(idx_key, token)[..16]`. Query = AND across tokens via
-`GROUP BY entry_id HAVING count(DISTINCT token) = n`. Result IDs cached in Redis under a
-per-user generation counter bumped on every write. Leaks token frequency within one user's data.
+Client: NFKD → strip diacritics → lowercase → words; terms = word + 3..12-char prefixes (≤2048
+per entry); token = `HMAC-SHA256(idx, "w:" + term)[..16]`. Queries send the tokens of their
+words (prefix-truncated to 12); the server answers with an AND over its `(user_id, token)`
+primary-key index and caches result ids in Redis under a per-user generation counter. Label
+names use an exact token (`"x:"`) for case-insensitive uniqueness.
+
+## Database (PostgreSQL 17)
+
+```
+users(id, email UNIQUE, name, password_hash, role, status, kdf_salt(16), kdf_m, kdf_t, kdf_p,
+      wrapped_key, recovery_wrapped_key, key_check, created_at, updated_at, last_login_at)
+entries(id (client), user_id → users CASCADE, kind note|diary, title_enc, body_enc, color, pinned,
+        archived, trashed_at, entry_date (diary), version, created_at, updated_at)
+labels(id (client), user_id, name_enc, name_bidx(16), UNIQUE(user_id, name_bidx))
+entry_labels(entry_id, label_id)
+media(id (client), user_id, entry_id, mime, size_bytes, width, height, storage_key, thumb_key, caption_enc)
+search_tokens(user_id, token(16), entry_id, PRIMARY KEY(user_id, token, entry_id))
+```
 
 ## Auth
 
-- Argon2id m=64 MiB, t=3, p=1, behind a semaphore (4 concurrent hashes).
-- Access JWT (HS256, 10 min). Refresh token: opaque 256-bit, HttpOnly/Secure/SameSite=Strict
-  cookie, stored hashed in Redis, rotated on every use; reuse of a rotated token revokes the family.
-  Native (Tauri) clients send `X-Client: native` and receive it in the body instead.
-- Suspend / role change / password reset set `authz:{uid}:min_iat` → older JWTs rejected at once.
-- CAPTCHA: ALTCHA v2 protocol (widget `altcha` 3.x, PBKDF2/SHA-256), HMAC-signed challenge with
-  expiry, replay blocked with `SET NX EX`. Login, register, forgot-password.
-- Forgot password: always 202; token hashed in Redis (30 min, single active token per user).
-- Rate limits (Redis fixed window): auth 10/min/IP + 5/15 min/email, API 300/min/user.
-- Admin seeding from `ADMIN_NAME`/`ADMIN_EMAIL`/`ADMIN_PASSWORD`, idempotent, at startup and via
-  `notes-server seed-admin`. An admin cannot demote/suspend/delete themselves or the last admin.
+- Argon2id over the client's auth key (m=64 MiB, t=3, p=1), ≤4 concurrent, dummy hash for
+  unknown emails. `prelogin` returns KDF parameters; for unknown emails a stable salt derived
+  from a server secret, so existence is not revealed.
+- Access JWT (HS256, 10 min). Refresh token: opaque, HttpOnly/Secure/SameSite=Strict cookie, hashed
+  in Redis, rotated on every use; reuse of a rotated token revokes the family. Native clients
+  (`X-Client: native`) get it in the body.
+- Suspend / role change / password reset revoke all sessions and reject older JWTs at once.
+- CAPTCHA: ALTCHA v2 (PBKDF2/SHA-256), HMAC-signed, single use. Login, register, forgot.
+- Forgot password: always 202; single-use token in Redis (30 min).
+- Rate limits: auth 10/min/IP + 5/15 min/email, API 300/min/user, uploads 200/h, previews 60/h.
 
-## API (`/api/v1`, errors as `application/problem+json`)
+## API (`/api/v1`, errors as `application/problem+json`, binary fields base64)
 
 ```
-POST auth/register|login|refresh|logout|forgot|reset    GET captcha    GET|PATCH me
-GET  entries?kind=&view=active|archived|trash&label=&cursor=&limit=
-GET  entries/diary?from=&to=
-POST entries   GET|PATCH|DELETE entries/{id}            (PATCH carries `version`, 409 on conflict)
+GET  captcha
+POST auth/prelogin {email} → kdf      auth/register {name,email,auth_key,kdf,keys,captcha}
+POST auth/login {email,auth_key,captcha} → {access_token, user, wrapped_key}
+POST auth/refresh|logout|forgot       auth/reset/info {token}   auth/reset {token,auth_key,kdf,
+     wrapped_key+key_check | new_keys}
+GET  me   GET|POST me/keys   POST me/password
+GET  entries?kind=&view=active|archived|trash&label=&cursor=&limit=     GET entries/diary?from=&to=
+POST entries {id,kind,title_enc,body_enc,tokens,…}   GET|PATCH|DELETE entries/{id}
+     (content PATCH = title_enc+body_enc+tokens+version, 409 on conflict; metadata needs no version)
 POST entries/{id}/restore   DELETE entries/{id}/purge   POST entries/trash/empty
-POST entries/{id}/checklist/{item_id}/toggle
-GET|POST labels   PATCH|DELETE labels/{id}   PUT entries/{id}/labels
-POST media   GET media/{id}[/thumb]?sig&exp   PATCH|DELETE media/{id}
-POST entries/{id}/links {url} → 202
-GET  search?q=&kind=
+GET|POST labels {id,name_enc,name_bidx}   PATCH|DELETE labels/{id}   PUT entries/{id}/labels
+POST search {tokens,kind}
+POST media (multipart id, entry_id, mime, width, height, original, thumb, caption_enc)
+GET  media/{id}/original|thumb (ciphertext, owner only)   PATCH|DELETE media/{id}
+GET  entries/{id}/media      POST link-preview {url} → {title, description, site_name, image, icon}
 POST ws/ticket   GET /ws?ticket=
-GET  admin/users?q=&role=&status=&cursor=   PATCH|DELETE admin/users/{id}
-POST admin/users/{id}/reset-password        GET admin/metrics
-     (admins cannot target themselves; role/status changes and deletion revoke the target's
-      sessions at once; the last active admin is protected with row locks, race-safe)
+GET  admin/users   PATCH|DELETE admin/users/{id}   POST admin/users/{id}/reset-password   GET admin/metrics
 GET  /healthz   /readyz
 ```
 
-- Media: `POST /media` (multipart `entry_id`, `file`, `caption`, ≤15 MB). Content is identified by
-  magic bytes (JPEG/PNG/WebP/GIF only), decoded under `image::Limits` (≤12 000 px per side,
-  ≤256 MiB), and a 480 px **lossless** WebP thumbnail is rendered (re-encoding strips EXIF/GPS;
-  lossy WebP would need the C libwebp). Original and thumbnail are encrypted with the owner's key
-  (AAD `media:original|thumb:{id}`) before reaching the `BlobStore` (filesystem; S3-ready trait).
-  `<img>` access uses HMAC-signed URLs bound to id + variant, expiring 1–2 h (hour-aligned so the
-  browser cache works), served with `nosniff`, `sandbox` CSP and `no-referrer`.
-- Cleanup: deleting media removes row then files; entry/user deletion cascades rows, and a GC
-  (startup + every 6 h) deletes files with no row and preview images no card uses (1 h grace).
-- Link previews: `POST /entries/{id}/links` → 202 `pending`, fetched in the background, then a
-  `link.ready` event. Only http(s) on 80/443; IP literals and every DNS answer must be public
-  (loopback, RFC 1918, link-local/metadata, CGNAT, ULA, 6to4, mapped IPv4… are refused) and the
+- **Media:** the client makes the thumbnail and encrypts original, thumbnail and caption
+  (AAD `media:original|thumb|caption:{id}`); the server stores opaque blobs (filesystem;
+  S3-ready trait), caps sizes, refuses to overwrite an existing id, and serves ciphertext only to
+  the owner. GC (startup + every 6 h) removes files left by entry/account deletion.
+- **Link previews:** stateless. Only http(s) on 80/443; IP literals and every DNS answer must be
+  public (loopback, RFC 1918, link-local/metadata, CGNAT, ULA, 6to4, mapped IPv4 refused); the
   connection goes only to vetted addresses; ≤3 redirects, each re-checked; no proxy; 8 s, 1 MB
-  page / 5 MB image. og:image and favicon are stored as encrypted media and served through signed
-  URLs, so clients never contact third-party hosts.
+  page / 2 MB image. Errors never contain the URL. The client encrypts what it keeps.
 
 ## WebSocket
 
@@ -117,12 +129,11 @@ GET  /healthz   /readyz
   | `entry.created` | `{kind}` |
   | `entry.updated` | `{pinned, archived, color, entry_date, content_changed}` or `{label_ids}` |
   | `entry.trashed` / `entry.restored` / `entry.purged` | — |
-  | `checklist.toggled` | `{item_id, checked}` |
   | `trash.emptied` | `{ids}` |
   | `labels.changed` | — (refetch labels) |
 
-  Patches never contain titles, bodies or label names: when `content_changed` is true the client
-  refetches the entry. A tab ignores events whose `origin` equals the `X-Client-Id` it sends.
+  Patches never contain titles, bodies, label names or ciphertext: when `content_changed` is true
+  the client refetches (and decrypts) the entry. A tab ignores events whose `origin` equals the `X-Client-Id` it sends.
 - Each instance: one `PSUBSCRIBE {prefix}events:*`, fan-out to local per-user `broadcast`
   channels (64-event buffer; a slower socket gets `resync`). Redis reconnects trigger `resync`.
 - Every 30 s the server pings and closes sockets whose sessions were revoked after they opened.

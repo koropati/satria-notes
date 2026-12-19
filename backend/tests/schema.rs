@@ -8,10 +8,10 @@ use uuid::Uuid;
 
 async fn insert_user(db: &PgPool, email: &str) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO users (id, email, name, password_hash, key_salt) VALUES ($1, $2, 'T', 'x', $3)")
+    sqlx::query("INSERT INTO users (id, email, name, password_hash, kdf_salt) VALUES ($1, $2, 'T', 'x', $3)")
         .bind(id)
         .bind(email)
-        .bind(vec![0u8; 32])
+        .bind(vec![0u8; 16])
         .execute(db)
         .await?;
     Ok(id)
@@ -27,6 +27,14 @@ async fn constraints_hold(db: PgPool) {
     assert!(
         insert_user(&db, "a@example.com").await.is_err(),
         "email unique"
+    );
+    let half_keys = sqlx::query("UPDATE users SET wrapped_key = '\\x01' WHERE id = $1")
+        .bind(uid)
+        .execute(&db)
+        .await;
+    assert!(
+        half_keys.is_err(),
+        "wrapped/recovery/check keys are set together or not at all"
     );
 
     let entry = |kind: &'static str, date: Option<&'static str>| {

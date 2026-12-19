@@ -12,16 +12,33 @@ import type {
   User,
 } from '@/domain/types'
 
+/** A new recovery key is returned exactly when the user must be shown it (once). */
+export interface AuthResult {
+  user: User
+  recoveryKey?: string
+}
+
+/** `locked`: the session is valid but this device has no key yet (password needed). */
+export interface RestoredSession {
+  user: User
+  locked: boolean
+}
+
+/** End-to-end encrypted accounts: passwords and keys never leave the device in usable form. */
 export interface AuthGateway {
   /** URL the CAPTCHA widget fetches challenges from. */
   readonly captchaUrl: string
-  login(email: string, password: string, captcha: string): Promise<User>
-  register(name: string, email: string, password: string, captcha: string): Promise<User>
+  login(email: string, password: string, captcha: string): Promise<AuthResult>
+  register(name: string, email: string, password: string, captcha: string): Promise<AuthResult>
   /** Resumes a session from the refresh cookie; `null` when there is none. */
-  restore(): Promise<User | null>
+  restore(): Promise<RestoredSession | null>
+  /** Re-derives the content key from the password on a device that has a session only. */
+  unlock(password: string): Promise<void>
   logout(): Promise<void>
   forgotPassword(email: string, captcha: string): Promise<void>
-  resetPassword(token: string, password: string): Promise<void>
+  /** With the recovery key the notes are kept; without it (`null`) they are deleted and a new
+   *  recovery key is returned. */
+  resetPassword(token: string, password: string, recoveryKey: string | null): Promise<string | null>
   /** Called when the session can no longer be refreshed (revoked, suspended, expired). */
   onExpired(handler: () => void): void
 }

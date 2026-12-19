@@ -50,7 +50,7 @@ async function submit() {
       <p v-if="error" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300" role="alert">
         {{ error }}
       </p>
-      <button class="btn-primary w-full" :disabled="busy || !captcha">{{ busy ? 'Masuk…' : 'Masuk' }}</button>
+      <button class="btn-primary w-full" :disabled="busy || !captcha">{{ busy ? 'Membuka kunci…' : 'Masuk' }}</button>
     </form>
     <p class="mt-6 text-center text-sm text-stone-500">
       Belum punya akun?

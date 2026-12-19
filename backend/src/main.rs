@@ -88,7 +88,7 @@ async fn run(seed_only: bool) -> Result<(), BoxError> {
         loop {
             every.tick().await;
             match media.gc().await {
-                Ok(r) => tracing::info!(rows = r.rows, blobs = r.blobs, "media gc"),
+                Ok(r) => tracing::info!(blobs = r.blobs, "media gc"),
                 Err(e) => tracing::warn!(error = %e, "media gc failed"),
             }
         }
@@ -117,10 +117,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let _ = dotenvy::dotenv();
+    let dotenv = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    // A missing .env is normal (containers); a malformed one silently drops every later line.
+    if let Err(e) = dotenv
+        && !e.not_found()
+    {
+        tracing::warn!(error = %e, ".env could not be parsed; later variables were not loaded");
+    }
     match run(command.as_deref() == Some("seed-admin")).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

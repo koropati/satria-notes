@@ -1,7 +1,7 @@
 # Satria Notes
 
-Self-hosted notes & personal diary with at-rest encryption, real-time sync across devices, and
-an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, Vue 3 PWA frontend
+Self-hosted notes & personal diary with **end-to-end encryption** (the server cannot read your
+notes), real-time sync across devices, and an admin dashboard. Rust (axum) + PostgreSQL 17 + Valkey backend, Vue 3 PWA frontend
 (Tauri v2 for desktop/mobile).
 
 > **Status: early development.** Done so far: schema/migrations, field encryption, blind-index
@@ -56,6 +56,9 @@ npm run build      # dist/ — served by the backend when STATIC_DIR points at i
 Layers mirror the backend: `domain/` (pure types and rules), `application/` (ports + Pinia
 stores = use cases), `infrastructure/` (HTTP, WebSocket, storage adapters), `presentation/`
 (router, views, components). `main.ts` is the only place adapters are chosen.
+
+Notes are encrypted in the browser before upload. At sign-up (and an admin's first login) the app
+shows a **recovery key** once: it is the only way to keep your notes after a forgotten password.
 
 On iPhone/iPad, open the site in Safari → Share → **Add to Home Screen** to install it as an app
 (no App Store needed). Android/desktop Chrome offers **Install** directly.

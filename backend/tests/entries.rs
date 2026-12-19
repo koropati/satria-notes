@@ -1,10 +1,38 @@
-//! Notes/diary/labels/search over HTTP against real Postgres + Redis.
+//! Notes/diary/labels/search over HTTP against real Postgres + Redis. Under E2EE the server sees
+//! only ciphertext and client-made search tokens; here readable bytes stand in for ciphertext
+//! (the server must treat them as opaque) and SHA-256 of a word stands in for its HMAC token.
 mod common;
 
 use axum::http::Method;
-use common::{Res, TestApp, app};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use common::{Res, TestApp, app, b64};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Fake "token" for a word (the real client uses HMAC under the user's index key).
+fn tok(word: &str) -> String {
+    b64(&Sha256::digest(word.as_bytes())[..16])
+}
+
+/// New-note body: ciphertext stand-ins carry the title so tests can read order back.
+fn note(title: &str, words: &[&str]) -> Value {
+    json!({
+        "id": Uuid::now_v7(),
+        "kind": "note",
+        "title_enc": b64(title.as_bytes()),
+        "body_enc": b64(format!("body:{title}").as_bytes()),
+        "tokens": words.iter().map(|w| tok(w)).collect::<Vec<_>>(),
+    })
+}
+
+fn with(mut base: Value, extra: Value) -> Value {
+    for (k, v) in extra.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    base
+}
 
 struct User<'a> {
     t: &'a TestApp,
@@ -17,11 +45,16 @@ impl User<'_> {
             .call(method, uri, &[("authorization", &self.bearer)], body)
             .await
     }
-    async fn search(&self, q: &str) -> Res {
-        self.req(Method::GET, &format!("/api/v1/search?q={q}"), None)
-            .await
+    async fn search(&self, words: &[&str]) -> Res {
+        let tokens: Vec<String> = words.iter().map(|w| tok(w)).collect();
+        self.req(
+            Method::POST,
+            "/api/v1/search",
+            Some(json!({ "tokens": tokens })),
+        )
+        .await
     }
-    async fn note(&self, body: Value) -> Value {
+    async fn create(&self, body: Value) -> Value {
         let r = self.req(Method::POST, "/api/v1/entries", Some(body)).await;
         assert_eq!(r.status, 201, "{}", r.body);
         r.body
@@ -42,58 +75,72 @@ fn titles(v: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| e["title"].as_str().unwrap().to_owned())
+        .map(|e| {
+            String::from_utf8(STANDARD.decode(e["title_enc"].as_str().unwrap()).unwrap()).unwrap()
+        })
         .collect()
 }
 
 #[sqlx::test]
-async fn note_crud_versioning_and_ciphertext_at_rest(db: PgPool) {
+async fn ciphertext_round_trip_and_versioning(db: PgPool) {
     let t = app(db.clone()).await;
     let u = user(&t, "a@x.com").await;
-    let n = u
-        .note(json!({"kind": "note", "title": "Rahasia negara", "content": {"format": "markdown", "text": "kode **nuklir** 1234"}, "color": "teal"}))
-        .await;
-    let id = n["id"].as_str().unwrap();
+    let ciphertext: Vec<u8> = (0..=255u8).collect();
+    let body = with(
+        note("x", &["kopi"]),
+        json!({"title_enc": b64(&ciphertext), "color": "teal"}),
+    );
+    let n = u.create(body).await;
+    let id = n["id"].as_str().unwrap().to_owned();
     assert_eq!(n["version"], 1);
-    assert_eq!(n["content"]["format"], "markdown");
-
-    // Nothing readable reaches Postgres.
-    let (title, body): (Vec<u8>, Vec<u8>) =
-        sqlx::query_as("SELECT title_enc, body_enc FROM entries")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    for blob in [&title, &body] {
-        let lossy = String::from_utf8_lossy(blob).to_lowercase();
-        assert!(
-            !lossy.contains("rahasia") && !lossy.contains("nuklir"),
-            "plaintext leaked"
-        );
-    }
+    assert_eq!(
+        n["title_enc"],
+        b64(&ciphertext),
+        "stored and returned byte-for-byte"
+    );
+    let (stored,): (Vec<u8>,) = sqlx::query_as("SELECT title_enc FROM entries")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored, ciphertext,
+        "the server keeps exactly what the client encrypted"
+    );
 
     let uri = format!("/api/v1/entries/{id}");
-    let r = u
-        .req(Method::PATCH, &uri, Some(json!({"title": "x"})))
-        .await;
+    let content = json!({"title_enc": b64(b"v2"), "body_enc": b64(b"b2"), "tokens": [tok("teh")]});
+    let r = u.req(Method::PATCH, &uri, Some(content.clone())).await;
     assert_eq!(r.status, 422, "content edits need a version");
+    let partial = u
+        .req(
+            Method::PATCH,
+            &uri,
+            Some(json!({"version": 1, "title_enc": b64(b"v2")})),
+        )
+        .await;
+    assert_eq!(
+        partial.status, 422,
+        "title, body and tokens travel together"
+    );
     let r = u
         .req(
             Method::PATCH,
             &uri,
-            Some(json!({"version": 1, "title": "Rahasia umum"})),
+            Some(with(content.clone(), json!({"version": 1}))),
         )
         .await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.body["version"], 2);
+    assert_eq!(
+        (r.status.as_u16(), r.body["version"].as_i64()),
+        (200, Some(2))
+    );
     let stale = u
         .req(
             Method::PATCH,
             &uri,
-            Some(json!({"version": 1, "title": "lost update"})),
+            Some(with(content, json!({"version": 1}))),
         )
         .await;
     assert_eq!(stale.status, 409);
-    // Metadata-only changes apply on top of the latest version.
     let r = u
         .req(
             Method::PATCH,
@@ -106,14 +153,34 @@ async fn note_crud_versioning_and_ciphertext_at_rest(db: PgPool) {
         (Some(true), true)
     );
     assert_eq!(
-        u.req(Method::GET, &uri, None).await.body["title"],
-        "Rahasia umum"
+        titles(&json!([u.req(Method::GET, &uri, None).await.body])),
+        ["v2"]
     );
 
-    let bad = u
-        .req(Method::PATCH, &uri, Some(json!({"color": "chartreuse"})))
+    let dup = u
+        .req(
+            Method::POST,
+            "/api/v1/entries",
+            Some(with(note("y", &[]), json!({"id": id}))),
+        )
         .await;
-    assert_eq!(bad.status, 422);
+    assert_eq!(dup.status, 409, "client ids are unique");
+    let empty = u
+        .req(
+            Method::POST,
+            "/api/v1/entries",
+            Some(with(note("y", &[]), json!({"body_enc": ""}))),
+        )
+        .await;
+    assert_eq!(empty.status, 422);
+    let bad_tok = u
+        .req(
+            Method::POST,
+            "/api/v1/entries",
+            Some(with(note("y", &[]), json!({"tokens": [b64(b"short")]}))),
+        )
+        .await;
+    assert_eq!(bad_tok.status, 422);
     assert_eq!(
         u.req(Method::GET, "/api/v1/entries/not-a-uuid", None)
             .await
@@ -127,9 +194,7 @@ async fn users_cannot_see_each_other(db: PgPool) {
     let t = app(db).await;
     let a = user(&t, "a@x.com").await;
     let b = user(&t, "b@x.com").await;
-    let n = a
-        .note(json!({"kind": "note", "title": "mine", "content": {"text": "kopi"}}))
-        .await;
+    let n = a.create(note("mine", &["kopi"])).await;
     let uri = format!("/api/v1/entries/{}", n["id"].as_str().unwrap());
     assert_eq!(b.req(Method::GET, &uri, None).await.status, 404);
     assert_eq!(
@@ -140,11 +205,8 @@ async fn users_cannot_see_each_other(db: PgPool) {
     );
     assert_eq!(b.req(Method::DELETE, &uri, None).await.status, 404);
     assert!(titles(&b.req(Method::GET, "/api/v1/entries", None).await.body).is_empty());
-    assert!(titles(&b.req(Method::GET, "/api/v1/search?q=kopi", None).await.body).is_empty());
-    assert_eq!(
-        titles(&a.req(Method::GET, "/api/v1/search?q=kopi", None).await.body),
-        ["mine"]
-    );
+    assert!(titles(&b.search(&["kopi"]).await.body).is_empty());
+    assert_eq!(titles(&a.search(&["kopi"]).await.body), ["mine"]);
 }
 
 #[sqlx::test]
@@ -154,8 +216,7 @@ async fn feed_order_pagination_archive_and_trash(db: PgPool) {
     let mut ids = vec![];
     for i in 0..5 {
         ids.push(
-            u.note(json!({"kind": "note", "title": format!("n{i}")}))
-                .await["id"]
+            u.create(note(&format!("n{i}"), &[])).await["id"]
                 .as_str()
                 .unwrap()
                 .to_owned(),
@@ -213,8 +274,10 @@ async fn feed_order_pagination_archive_and_trash(db: PgPool) {
         .body;
     assert!(trashed["trashed_at"].is_string());
     assert_eq!(trashed["pinned"], false, "trashing unpins");
-    let active = titles(&u.req(Method::GET, "/api/v1/entries", None).await.body);
-    assert_eq!(active, ["n4", "n3", "n2"]);
+    assert_eq!(
+        titles(&u.req(Method::GET, "/api/v1/entries", None).await.body),
+        ["n4", "n3", "n2"]
+    );
     assert_eq!(
         titles(
             &u.req(Method::GET, "/api/v1/entries?view=archived", None)
@@ -254,14 +317,13 @@ async fn feed_order_pagination_archive_and_trash(db: PgPool) {
         None,
     )
     .await;
-    assert_eq!(
+    assert!(
         titles(
             &u.req(Method::GET, "/api/v1/entries?view=trash", None)
                 .await
                 .body
         )
-        .len(),
-        0
+        .is_empty()
     );
 
     u.req(Method::DELETE, &format!("/api/v1/entries/{}", ids[2]), None)
@@ -281,42 +343,6 @@ async fn feed_order_pagination_archive_and_trash(db: PgPool) {
 }
 
 #[sqlx::test]
-async fn checklist_toggle(db: PgPool) {
-    let t = app(db).await;
-    let u = user(&t, "c@x.com").await;
-    let n = u
-        .note(json!({"kind": "note", "title": "Belanja", "content": {"format": "checklist", "items": [{"text": "telur"}, {"text": "susu"}]}}))
-        .await;
-    let item = n["content"]["items"][1]["id"].as_str().unwrap();
-    assert_eq!(n["content"]["items"][1]["checked"], false);
-    let uri = format!(
-        "/api/v1/entries/{}/checklist/{item}/toggle",
-        n["id"].as_str().unwrap()
-    );
-    let r = u.req(Method::POST, &uri, None).await;
-    assert_eq!(r.body["content"]["items"][1]["checked"], true);
-    assert_eq!(r.body["content"]["items"][0]["checked"], false);
-    let r = u
-        .req(Method::POST, &uri, Some(json!({"checked": true})))
-        .await;
-    assert_eq!(
-        r.body["content"]["items"][1]["checked"], true,
-        "explicit state is idempotent"
-    );
-    let missing = format!(
-        "/api/v1/entries/{}/checklist/{}/toggle",
-        n["id"].as_str().unwrap(),
-        uuid::Uuid::now_v7()
-    );
-    assert_eq!(u.req(Method::POST, &missing, None).await.status, 404);
-    // Checklist text is searchable.
-    assert_eq!(
-        titles(&u.req(Method::GET, "/api/v1/search?q=susu", None).await.body),
-        ["Belanja"]
-    );
-}
-
-#[sqlx::test]
 async fn diary_range_and_validation(db: PgPool) {
     let t = app(db).await;
     let u = user(&t, "d@x.com").await;
@@ -326,7 +352,11 @@ async fn diary_range_and_validation(db: PgPool) {
         ("2026-12-15", "hari ini"),
         ("2027-01-02", "tahun baru"),
     ] {
-        u.note(json!({"kind": "diary", "title": title, "entry_date": d, "content": {"format": "markdown", "text": "...", "mood": "happy"}})).await;
+        u.create(with(
+            note(title, &[]),
+            json!({"kind": "diary", "entry_date": d}),
+        ))
+        .await;
     }
     let r = u
         .req(
@@ -337,16 +367,15 @@ async fn diary_range_and_validation(db: PgPool) {
         .await;
     assert_eq!(titles(&r.body), ["hari ini", "kemarin", "awal"]);
     assert_eq!(r.body[0]["entry_date"], "2026-12-15");
-    assert_eq!(r.body[0]["content"]["mood"], "happy");
 
     let bad = u
         .req(
             Method::POST,
             "/api/v1/entries",
-            Some(json!({"kind": "diary", "title": "no date"})),
+            Some(with(note("x", &[]), json!({"kind": "diary"}))),
         )
         .await;
-    assert_eq!(bad.status, 422);
+    assert_eq!(bad.status, 422, "diary needs a date");
     let bad = u
         .req(
             Method::GET,
@@ -355,133 +384,130 @@ async fn diary_range_and_validation(db: PgPool) {
         )
         .await;
     assert_eq!(bad.status, 422);
-    let notes_only = u.req(Method::GET, "/api/v1/entries?kind=note", None).await;
-    assert!(titles(&notes_only.body).is_empty());
+    assert!(
+        titles(
+            &u.req(Method::GET, "/api/v1/entries?kind=note", None)
+                .await
+                .body
+        )
+        .is_empty()
+    );
 }
 
 #[sqlx::test]
 async fn labels_and_search(db: PgPool) {
     let t = app(db).await;
     let u = user(&t, "l@x.com").await;
+    let label_id = Uuid::now_v7();
+    let label = |id: Uuid, name: &[u8], bidx: u8| json!({"id": id, "name_enc": b64(name), "name_bidx": b64(&[bidx; 16])});
     let work = u
         .req(
             Method::POST,
             "/api/v1/labels",
-            Some(json!({"name": "Pekerjaan"})),
+            Some(label(label_id, b"enc(Kerja)", 5)),
         )
         .await;
     assert_eq!(work.status, 201);
-    let work_id = work.body["id"].as_str().unwrap().to_owned();
     let dup = u
         .req(
             Method::POST,
             "/api/v1/labels",
-            Some(json!({"name": " pekerjaan "})),
+            Some(label(Uuid::now_v7(), b"enc(kerja)", 5)),
         )
         .await;
-    assert_eq!(dup.status, 409, "names are unique case-insensitively");
+    assert_eq!(
+        dup.status, 409,
+        "same blind index = same name, whatever the ciphertext"
+    );
 
-    let a = u.note(json!({"kind": "note", "title": "Rapat proyek", "content": {"text": "Bahas anggaran"}, "label_ids": [work_id]})).await;
-    assert_eq!(a["label_ids"], json!([work_id]));
-    u.note(json!({"kind": "note", "title": "Resep", "content": {"text": "anggur merah"}}))
+    let a = u
+        .create(with(
+            note("Rapat proyek", &["rapat", "proyek", "anggaran"]),
+            json!({"label_ids": [label_id]}),
+        ))
         .await;
-
+    assert_eq!(a["label_ids"], json!([label_id]));
+    u.create(note("Resep", &["resep", "anggur"])).await;
     let by_label = u
         .req(
             Method::GET,
-            &format!("/api/v1/entries?label={work_id}"),
+            &format!("/api/v1/entries?label={label_id}"),
             None,
         )
         .await;
     assert_eq!(titles(&by_label.body), ["Rapat proyek"]);
+
     assert_eq!(
-        titles(&u.search("angg").await.body).len(),
-        2,
-        "prefix matches both"
-    );
-    assert_eq!(
-        titles(&u.search("ANGGARAN%20rapat").await.body),
+        titles(&u.search(&["anggaran", "rapat"]).await.body),
         ["Rapat proyek"]
     );
     assert!(
-        titles(&u.search("anggaran%20resep").await.body).is_empty(),
+        titles(&u.search(&["anggaran", "resep"]).await.body).is_empty(),
         "AND semantics"
     );
+    assert!(u.search(&[]).await.body.as_array().unwrap().is_empty());
 
-    // Edits re-index and invalidate the cached result.
+    // Content edits replace the index and invalidate cached results.
     let id = a["id"].as_str().unwrap();
     u.req(
         Method::PATCH,
         &format!("/api/v1/entries/{id}"),
-        Some(json!({"version": 1, "content": {"text": "Bahas jadwal"}})),
+        Some(
+            json!({"version": 1, "title_enc": b64(b"Rapat proyek"), "body_enc": b64(b"x"),
+                    "tokens": [tok("jadwal")]}),
+        ),
     )
     .await;
-    assert!(titles(&u.search("anggaran").await.body).is_empty());
-    assert_eq!(titles(&u.search("jadwal").await.body), ["Rapat proyek"]);
+    assert!(titles(&u.search(&["anggaran"]).await.body).is_empty());
+    assert_eq!(titles(&u.search(&["jadwal"]).await.body), ["Rapat proyek"]);
 
     let renamed = u
         .req(
             Method::PATCH,
-            &format!("/api/v1/labels/{work_id}"),
-            Some(json!({"name": "Kantor"})),
+            &format!("/api/v1/labels/{label_id}"),
+            Some(json!({"name_enc": b64(b"enc(Kantor)"), "name_bidx": b64(&[6; 16])})),
         )
         .await;
-    assert_eq!(renamed.body["name"], "Kantor");
+    assert_eq!(renamed.body["name_enc"], b64(b"enc(Kantor)"));
     let labels = u.req(Method::GET, "/api/v1/labels", None).await.body;
-    assert_eq!(labels[0]["name"], "Kantor");
+    assert_eq!(labels[0]["name_enc"], b64(b"enc(Kantor)"));
     assert_eq!(
-        u.req(Method::DELETE, &format!("/api/v1/labels/{work_id}"), None)
+        u.req(Method::DELETE, &format!("/api/v1/labels/{label_id}"), None)
             .await
             .status,
         204
     );
-    assert_eq!(
-        u.req(Method::GET, &format!("/api/v1/entries/{id}"), None)
-            .await
-            .body["label_ids"],
-        json!([])
-    );
+    let entry = u
+        .req(Method::GET, &format!("/api/v1/entries/{id}"), None)
+        .await
+        .body;
+    assert_eq!(entry["label_ids"], json!([]));
 }
 
-/// Latency check for the encrypted search path (run with `cargo test -- --ignored --nocapture`).
-/// Seeds 3,000 notes for one user, then times uncached and cached searches end to end.
+/// Latency check for the blind-index search path (run with `cargo test -- --ignored --nocapture`).
+/// Seeds 3,000 notes (~40 tokens each) for one user, then times uncached and cached searches.
 #[sqlx::test]
 #[ignore]
 async fn search_latency(db: PgPool) {
     let t = app(db).await;
-    let r = t.register("bench@x.com", "password123").await;
-    let uid: uuid::Uuid = r.body["user"]["id"].as_str().unwrap().parse().unwrap();
+    let u = user(&t, "bench@x.com").await;
     let words = [
         "kopi", "rapat", "anggaran", "liburan", "pantai", "proyek", "resep", "buku", "olahraga",
         "musik",
     ];
     for i in 0..3000 {
-        let text = format!(
-            "catatan {i} {} {} lorem ipsum dolor sit amet",
-            words[i % 10],
-            words[(i * 7) % 10]
-        );
-        let new = serde_json::from_value(
-            json!({"kind": "note", "title": format!("judul {i}"), "content": {"text": text}}),
-        )
-        .unwrap();
-        t.state
-            .entries
-            .create(&notes_server::domain::events::Actor::user(uid), new)
-            .await
-            .unwrap();
+        let mut toks: Vec<String> = vec![
+            words[i % 10].into(),
+            words[(i * 7) % 10].into(),
+            format!("catatan{i}"),
+        ];
+        toks.extend((0..37).map(|j| format!("w{}", (i * 31 + j) % 5000)));
+        let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+        u.create(note(&format!("judul {i}"), &refs)).await;
     }
-    let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
     for label in ["uncached", "cached"] {
         let start = std::time::Instant::now();
-        let res = t
-            .call(
-                Method::GET,
-                "/api/v1/search?q=anggaran%20pantai",
-                &[("authorization", &bearer)],
-                None,
-            )
-            .await;
+        let res = u.search(&["anggaran", "pantai"]).await;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         println!(
             "search {label}: {ms:.1} ms, {} hits",

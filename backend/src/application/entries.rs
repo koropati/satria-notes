@@ -1,5 +1,6 @@
-//! Notes, diary entries and labels. All plaintext lives here: content is encrypted before it
-//! reaches a repository and decrypted after it comes back.
+//! Notes, diary entries and labels under end-to-end encryption. The client sends ciphertext
+//! (`*_enc`) and its own search tokens; this service checks ownership, sizes and versions,
+//! keeps feeds ordered and broadcasts changes. It never sees or needs plaintext.
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -8,25 +9,25 @@ use sha2::{Digest, Sha256};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::domain::auth::UserRepository;
+use super::b64;
 use crate::domain::entry::{
-    Cursor, EntryContent, EntryKind, EntryRepository, EntryView, LabelRepository, ListQuery,
-    SearchCache, StoredEntry, StoredLabel,
+    Cursor, EntryKind, EntryRepository, EntryView, LabelRepository, ListQuery, SearchCache,
+    StoredEntry, StoredLabel,
 };
 use crate::domain::events::{Actor, Event, EventBus};
-use crate::domain::{BlindIndexer, BlindToken, Cipher, DomainError};
+use crate::domain::{BlindToken, DomainError};
 
 time::serde::format_description!(pub iso_date, Date, "[year]-[month]-[day]");
 
 pub const COLORS: &[&str] = &[
     "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "brown", "gray",
 ];
-const MAX_TITLE: usize = 500;
-const MAX_TEXT: usize = 100_000;
-const MAX_ITEMS: usize = 500;
-const MAX_ITEM_TEXT: usize = 2_000;
-const MAX_MOOD: usize = 32;
-const MAX_LABEL: usize = 50;
+/// Ciphertext caps (AES-GCM adds 29 bytes; base64 on the wire adds a third on top).
+const MAX_TITLE_ENC: usize = 4 * 1024;
+const MAX_BODY_ENC: usize = 1024 * 1024;
+const MAX_LABEL_ENC: usize = 1024;
+const MAX_TOKENS: usize = 2048;
+const MAX_QUERY_TOKENS: usize = 32;
 const MAX_LABELS_PER_ENTRY: usize = 20;
 const MAX_DIARY_SPAN_DAYS: i64 = 400;
 const SEARCH_LIMIT: i64 = 50;
@@ -36,8 +37,10 @@ const CONFLICT: &str = "entry was changed on another device; reload it";
 pub struct EntryDto {
     pub id: Uuid,
     pub kind: EntryKind,
-    pub title: String,
-    pub content: EntryContent,
+    #[serde(with = "b64")]
+    pub title_enc: Vec<u8>,
+    #[serde(with = "b64")]
+    pub body_enc: Vec<u8>,
     pub color: Option<String>,
     pub pinned: bool,
     pub archived: bool,
@@ -53,13 +56,37 @@ pub struct EntryDto {
     pub updated_at: OffsetDateTime,
 }
 
+impl From<StoredEntry> for EntryDto {
+    fn from(s: StoredEntry) -> Self {
+        Self {
+            id: s.id,
+            kind: s.kind,
+            title_enc: s.title_enc,
+            body_enc: s.body_enc,
+            color: s.color,
+            pinned: s.pinned,
+            archived: s.archived,
+            trashed_at: s.trashed_at,
+            entry_date: s.entry_date,
+            version: s.version,
+            label_ids: s.label_ids,
+            created_at: s.created_at,
+            updated_at: s.updated_at,
+        }
+    }
+}
+
+/// The client chooses `id` because it is part of the ciphertext's associated data.
 #[derive(Debug, Deserialize)]
 pub struct NewEntry {
+    pub id: Uuid,
     pub kind: EntryKind,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub content: EntryContent,
+    #[serde(with = "b64")]
+    pub title_enc: Vec<u8>,
+    #[serde(with = "b64")]
+    pub body_enc: Vec<u8>,
+    #[serde(default, deserialize_with = "b64::list::deserialize")]
+    pub tokens: Vec<Vec<u8>>,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
@@ -70,13 +97,17 @@ pub struct NewEntry {
     pub label_ids: Vec<Uuid>,
 }
 
-/// Content edits (`title`, `content`, `entry_date`) must carry the `version` they were based on;
-/// metadata-only changes may omit it and are applied to the latest version.
+/// A content edit sends `title_enc`, `body_enc` and `tokens` together with the `version` it was
+/// based on; metadata-only changes may omit `version` and apply to the latest version.
 #[derive(Debug, Default, Deserialize)]
 pub struct EntryPatch {
     pub version: Option<i32>,
-    pub title: Option<String>,
-    pub content: Option<EntryContent>,
+    #[serde(default, with = "b64::option")]
+    pub title_enc: Option<Vec<u8>>,
+    #[serde(default, with = "b64::option")]
+    pub body_enc: Option<Vec<u8>>,
+    #[serde(default, deserialize_with = "b64::list::option::deserialize")]
+    pub tokens: Option<Vec<Vec<u8>>>,
     /// `""` clears the color.
     pub color: Option<String>,
     pub pinned: Option<bool>,
@@ -94,15 +125,22 @@ pub struct Page {
 #[derive(Debug, Clone, Serialize)]
 pub struct LabelDto {
     pub id: Uuid,
-    pub name: String,
+    #[serde(with = "b64")]
+    pub name_enc: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LabelInput {
+    #[serde(with = "b64")]
+    pub name_enc: Vec<u8>,
+    /// Client HMAC of the normalized name: lets the server enforce unique names blindly.
+    #[serde(with = "b64")]
+    pub name_bidx: Vec<u8>,
 }
 
 pub struct EntryService {
-    pub users: Arc<dyn UserRepository>,
     pub entries: Arc<dyn EntryRepository>,
     pub labels: Arc<dyn LabelRepository>,
-    pub cipher: Arc<dyn Cipher>,
-    pub index: Arc<dyn BlindIndexer>,
     pub cache: Arc<dyn SearchCache>,
     pub events: Arc<dyn EventBus>,
 }
@@ -111,45 +149,32 @@ fn invalid(msg: impl Into<String>) -> DomainError {
     DomainError::Validation(msg.into())
 }
 
-fn validate(e: &EntryDto) -> Result<(), DomainError> {
-    let c = &e.content;
-    if e.title.chars().count() > MAX_TITLE {
-        return Err(invalid(format!(
-            "title is longer than {MAX_TITLE} characters"
-        )));
+fn check_len(name: &str, bytes: &[u8], max: usize) -> Result<(), DomainError> {
+    if bytes.is_empty() || bytes.len() > max {
+        return Err(invalid(format!("{name} must be 1 to {max} bytes")));
     }
-    if c.text.chars().count() > MAX_TEXT {
-        return Err(invalid(format!(
-            "text is longer than {MAX_TEXT} characters"
-        )));
+    Ok(())
+}
+
+fn tokens(raw: Vec<Vec<u8>>, max: usize) -> Result<Vec<BlindToken>, DomainError> {
+    if raw.len() > max {
+        return Err(invalid(format!("at most {max} search tokens")));
     }
-    if c.items.len() > MAX_ITEMS {
-        return Err(invalid(format!(
-            "a checklist holds at most {MAX_ITEMS} items"
-        )));
-    }
-    if c.items
-        .iter()
-        .any(|i| i.text.chars().count() > MAX_ITEM_TEXT)
-    {
-        return Err(invalid(format!(
-            "checklist items are limited to {MAX_ITEM_TEXT} characters"
-        )));
-    }
-    let mut ids: Vec<Uuid> = c.items.iter().map(|i| i.id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.len() != c.items.len() {
-        return Err(invalid("checklist item ids must be unique"));
-    }
-    if c.mood
-        .as_ref()
-        .is_some_and(|m| m.chars().count() > MAX_MOOD)
-    {
-        return Err(invalid(format!(
-            "mood is longer than {MAX_MOOD} characters"
-        )));
-    }
+    let mut out: Vec<BlindToken> = raw
+        .into_iter()
+        .map(|t| {
+            t.try_into()
+                .map_err(|_| invalid("search tokens must be 16 bytes"))
+        })
+        .collect::<Result<_, _>>()?;
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn validate(e: &StoredEntry) -> Result<(), DomainError> {
+    check_len("title_enc", &e.title_enc, MAX_TITLE_ENC)?;
+    check_len("body_enc", &e.body_enc, MAX_BODY_ENC)?;
     if let Some(color) = &e.color
         && !COLORS.contains(&color.as_str())
     {
@@ -163,20 +188,6 @@ fn validate(e: &EntryDto) -> Result<(), DomainError> {
         (EntryKind::Note, Some(_)) => Err(invalid("notes have no entry_date")),
         _ => Ok(()),
     }
-}
-
-/// Everything searchable, as one string for the blind indexer.
-fn index_text(e: &EntryDto) -> String {
-    let mut s = format!("{}\n{}", e.title, e.content.text);
-    for item in &e.content.items {
-        s.push('\n');
-        s.push_str(&item.text);
-    }
-    if let Some(mood) = &e.content.mood {
-        s.push('\n');
-        s.push_str(mood);
-    }
-    s
 }
 
 pub fn encode_cursor(c: &Cursor) -> String {
@@ -204,82 +215,7 @@ pub fn decode_cursor(s: &str) -> Result<Cursor, DomainError> {
     })
 }
 
-fn clean_label(name: &str) -> Result<String, DomainError> {
-    let name = name.trim();
-    match name.chars().count() {
-        1..=MAX_LABEL => Ok(name.to_owned()),
-        _ => Err(invalid(format!(
-            "label names are 1 to {MAX_LABEL} characters"
-        ))),
-    }
-}
-
-fn aad(table_col: &str, id: Uuid) -> Vec<u8> {
-    format!("{table_col}:{id}").into_bytes()
-}
-
 impl EntryService {
-    async fn salt(&self, user_id: Uuid) -> Result<Vec<u8>, DomainError> {
-        self.users
-            .key_salt(user_id)
-            .await?
-            .ok_or(DomainError::Unauthorized)
-    }
-
-    fn seal(&self, salt: &[u8], user_id: Uuid, e: &EntryDto) -> Result<StoredEntry, DomainError> {
-        let body = serde_json::to_vec(&e.content).map_err(DomainError::internal)?;
-        Ok(StoredEntry {
-            id: e.id,
-            user_id,
-            kind: e.kind,
-            title_enc: self.cipher.encrypt(
-                salt,
-                &aad("entries:title", e.id),
-                e.title.as_bytes(),
-            )?,
-            body_enc: self
-                .cipher
-                .encrypt(salt, &aad("entries:body", e.id), &body)?,
-            color: e.color.clone(),
-            pinned: e.pinned,
-            archived: e.archived,
-            trashed_at: e.trashed_at,
-            entry_date: e.entry_date,
-            version: e.version,
-            label_ids: e.label_ids.clone(),
-            created_at: e.created_at,
-            updated_at: e.updated_at,
-        })
-    }
-
-    fn open(&self, salt: &[u8], s: StoredEntry) -> Result<EntryDto, DomainError> {
-        let title = self
-            .cipher
-            .decrypt(salt, &aad("entries:title", s.id), &s.title_enc)?;
-        let body = self
-            .cipher
-            .decrypt(salt, &aad("entries:body", s.id), &s.body_enc)?;
-        Ok(EntryDto {
-            id: s.id,
-            kind: s.kind,
-            title: String::from_utf8(title).map_err(DomainError::internal)?,
-            content: serde_json::from_slice(&body).map_err(DomainError::internal)?,
-            color: s.color,
-            pinned: s.pinned,
-            archived: s.archived,
-            trashed_at: s.trashed_at,
-            entry_date: s.entry_date,
-            version: s.version,
-            label_ids: s.label_ids,
-            created_at: s.created_at,
-            updated_at: s.updated_at,
-        })
-    }
-
-    fn open_all(&self, salt: &[u8], rows: Vec<StoredEntry>) -> Result<Vec<EntryDto>, DomainError> {
-        rows.into_iter().map(|s| self.open(salt, s)).collect()
-    }
-
     /// After every write: drop cached search results and push the delta to the user's other
     /// tabs/devices. Neither can undo a committed write, so failures are logged, not returned.
     async fn changed(
@@ -307,15 +243,13 @@ impl EntryService {
 
     pub async fn create(&self, actor: &Actor, new: NewEntry) -> Result<EntryDto, DomainError> {
         let user_id = actor.user_id;
-        let salt = self.salt(user_id).await?;
         let now = OffsetDateTime::now_utc();
-        let mut content = new.content;
-        content.mood = content.mood.filter(|m| !m.trim().is_empty());
-        let dto = EntryDto {
-            id: Uuid::now_v7(),
+        let entry = StoredEntry {
+            id: new.id,
+            user_id,
             kind: new.kind,
-            title: new.title.trim().to_owned(),
-            content,
+            title_enc: new.title_enc,
+            body_enc: new.body_enc,
             color: new.color.filter(|c| !c.is_empty()),
             pinned: new.pinned,
             archived: false,
@@ -326,16 +260,13 @@ impl EntryService {
             created_at: now,
             updated_at: now,
         };
-        validate(&dto)?;
-        let tokens = self.index.document_tokens(&salt, &index_text(&dto));
-        self.entries
-            .insert(&self.seal(&salt, user_id, &dto)?, &tokens)
-            .await?;
-        let dto = if new.label_ids.is_empty() {
-            dto
-        } else {
-            self.apply_labels(user_id, dto.id, new.label_ids).await?
-        };
+        validate(&entry)?;
+        let tokens = tokens(new.tokens, MAX_TOKENS)?;
+        self.entries.insert(&entry, &tokens).await?;
+        let mut dto = EntryDto::from(entry);
+        if !new.label_ids.is_empty() {
+            dto = self.apply_labels(user_id, dto.id, new.label_ids).await?;
+        }
         let patch = serde_json::json!({ "kind": dto.kind });
         self.changed(
             actor,
@@ -349,13 +280,11 @@ impl EntryService {
     }
 
     pub async fn get(&self, user_id: Uuid, id: Uuid) -> Result<EntryDto, DomainError> {
-        let salt = self.salt(user_id).await?;
-        let stored = self
-            .entries
+        self.entries
             .get(user_id, id)
             .await?
-            .ok_or(DomainError::NotFound)?;
-        self.open(&salt, stored)
+            .map(Into::into)
+            .ok_or(DomainError::NotFound)
     }
 
     pub async fn list(
@@ -367,7 +296,6 @@ impl EntryService {
         cursor: Option<&str>,
         limit: Option<i64>,
     ) -> Result<Page, DomainError> {
-        let salt = self.salt(user_id).await?;
         let limit = limit.unwrap_or(50).clamp(1, 100);
         let q = ListQuery {
             kind,
@@ -390,7 +318,7 @@ impl EntryService {
             None
         };
         Ok(Page {
-            items: self.open_all(&salt, rows)?,
+            items: rows.into_iter().map(Into::into).collect(),
             next_cursor,
         })
     }
@@ -406,39 +334,38 @@ impl EntryService {
                 "date range must be ordered and at most {MAX_DIARY_SPAN_DAYS} days"
             )));
         }
-        let salt = self.salt(user_id).await?;
-        let rows = self.entries.diary_range(user_id, from, to).await?;
-        self.open_all(&salt, rows)
+        Ok(self
+            .entries
+            .diary_range(user_id, from, to)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     /// Read-modify-write with optimistic locking. Without `expected` the change is retried on
-    /// top of concurrent edits (safe for metadata/toggles); with it a mismatch is a conflict.
+    /// top of concurrent edits (safe for metadata); with it a mismatch is a conflict.
     async fn mutate(
         &self,
         user_id: Uuid,
         id: Uuid,
         expected: Option<i32>,
-        apply: impl Fn(&mut EntryDto) -> Result<(), DomainError>,
+        tokens: Option<&[BlindToken]>,
+        apply: impl Fn(&mut StoredEntry) -> Result<(), DomainError>,
     ) -> Result<EntryDto, DomainError> {
-        let salt = self.salt(user_id).await?;
         for _ in 0..3 {
-            let stored = self
+            let mut entry = self
                 .entries
                 .get(user_id, id)
                 .await?
                 .ok_or(DomainError::NotFound)?;
-            if expected.is_some_and(|v| v != stored.version) {
+            if expected.is_some_and(|v| v != entry.version) {
                 return Err(DomainError::Conflict(CONFLICT));
             }
-            let mut dto = self.open(&salt, stored)?;
-            let before = index_text(&dto);
-            apply(&mut dto)?;
-            validate(&dto)?;
-            let after = index_text(&dto);
-            let tokens = (after != before).then(|| self.index.document_tokens(&salt, &after));
-            let sealed = self.seal(&salt, user_id, &dto)?;
-            match self.entries.update(&sealed, tokens.as_deref()).await? {
-                Some(saved) => return self.open(&salt, saved),
+            apply(&mut entry)?;
+            validate(&entry)?;
+            match self.entries.update(&entry, tokens).await? {
+                Some(saved) => return Ok(saved.into()),
                 None if expected.is_none() => continue,
                 None => return Err(DomainError::Conflict(CONFLICT)),
             }
@@ -452,21 +379,28 @@ impl EntryService {
         id: Uuid,
         patch: EntryPatch,
     ) -> Result<EntryDto, DomainError> {
-        let edits_content =
-            patch.title.is_some() || patch.content.is_some() || patch.entry_date.is_some();
-        if edits_content && patch.version.is_none() {
-            return Err(invalid(
-                "version is required when editing title, content or date",
-            ));
+        let content = match (patch.title_enc, patch.body_enc, patch.tokens) {
+            (None, None, None) => None,
+            (Some(t), Some(b), Some(tok)) => Some((t, b, tokens(tok, MAX_TOKENS)?)),
+            _ => {
+                return Err(invalid(
+                    "title_enc, body_enc and tokens must be sent together",
+                ));
+            }
+        };
+        if content.is_some() && patch.version.is_none() {
+            return Err(invalid("version is required when editing content"));
         }
+        let content_changed = content.is_some();
+        let index = content.as_ref().map(|(_, _, t)| t.as_slice());
         let dto = self
-            .mutate(actor.user_id, id, patch.version, |e| {
-                if let Some(t) = &patch.title {
-                    e.title = t.trim().to_owned();
+            .mutate(actor.user_id, id, patch.version, index, |e| {
+                if e.trashed_at.is_some() {
+                    return Err(invalid("restore the entry from trash before editing it"));
                 }
-                if let Some(c) = &patch.content {
-                    e.content = c.clone();
-                    e.content.mood = e.content.mood.take().filter(|m| !m.trim().is_empty());
+                if let Some((t, b, _)) = &content {
+                    e.title_enc = t.clone();
+                    e.body_enc = b.clone();
                 }
                 if let Some(c) = &patch.color {
                     e.color = (!c.is_empty()).then(|| c.clone());
@@ -480,9 +414,6 @@ impl EntryService {
                 if patch.entry_date.is_some() {
                     e.entry_date = patch.entry_date;
                 }
-                if e.trashed_at.is_some() {
-                    return Err(invalid("restore the entry from trash before editing it"));
-                }
                 Ok(())
             })
             .await?;
@@ -491,7 +422,7 @@ impl EntryService {
             "archived": dto.archived,
             "color": dto.color,
             "entry_date": dto.entry_date.map(|d| d.to_string()),
-            "content_changed": edits_content,
+            "content_changed": content_changed,
         });
         self.changed(actor, "entry.updated", Some(id), Some(dto.version), delta)
             .await;
@@ -500,7 +431,7 @@ impl EntryService {
 
     pub async fn trash(&self, actor: &Actor, id: Uuid) -> Result<EntryDto, DomainError> {
         let dto = self
-            .mutate(actor.user_id, id, None, |e| {
+            .mutate(actor.user_id, id, None, None, |e| {
                 if e.trashed_at.is_none() {
                     e.trashed_at = Some(OffsetDateTime::now_utc());
                     e.pinned = false;
@@ -521,7 +452,7 @@ impl EntryService {
 
     pub async fn restore(&self, actor: &Actor, id: Uuid) -> Result<EntryDto, DomainError> {
         let dto = self
-            .mutate(actor.user_id, id, None, |e| {
+            .mutate(actor.user_id, id, None, None, |e| {
                 e.trashed_at = None;
                 Ok(())
             })
@@ -538,10 +469,9 @@ impl EntryService {
     }
 
     pub async fn purge(&self, actor: &Actor, id: Uuid) -> Result<(), DomainError> {
-        let user_id = actor.user_id;
         let stored = self
             .entries
-            .get(user_id, id)
+            .get(actor.user_id, id)
             .await?
             .ok_or(DomainError::NotFound)?;
         if stored.trashed_at.is_none() {
@@ -549,7 +479,7 @@ impl EntryService {
                 "only entries in the trash can be deleted permanently",
             ));
         }
-        self.entries.delete(user_id, id).await?;
+        self.entries.delete(actor.user_id, id).await?;
         self.changed(
             actor,
             "entry.purged",
@@ -567,47 +497,6 @@ impl EntryService {
         self.changed(actor, "trash.emptied", None, None, patch)
             .await;
         Ok(ids)
-    }
-
-    /// `checked = None` flips the current state.
-    pub async fn toggle_item(
-        &self,
-        actor: &Actor,
-        id: Uuid,
-        item_id: Uuid,
-        checked: Option<bool>,
-    ) -> Result<EntryDto, DomainError> {
-        let dto = self
-            .mutate(actor.user_id, id, None, |e| {
-                if e.trashed_at.is_some() {
-                    return Err(invalid("restore the entry from trash before editing it"));
-                }
-                let item = e
-                    .content
-                    .items
-                    .iter_mut()
-                    .find(|i| i.id == item_id)
-                    .ok_or(DomainError::NotFound)?;
-                item.checked = checked.unwrap_or(!item.checked);
-                Ok(())
-            })
-            .await?;
-        let checked = dto
-            .content
-            .items
-            .iter()
-            .find(|i| i.id == item_id)
-            .map(|i| i.checked);
-        let patch = serde_json::json!({ "item_id": item_id, "checked": checked });
-        self.changed(
-            actor,
-            "checklist.toggled",
-            Some(id),
-            Some(dto.version),
-            patch,
-        )
-        .await;
-        Ok(dto)
     }
 
     pub async fn set_labels(
@@ -644,18 +533,17 @@ impl EntryService {
         self.get(user_id, id).await
     }
 
+    /// `tokens` are the client's HMACs of the query words (AND, prefix semantics).
     pub async fn search(
         &self,
         user_id: Uuid,
-        query: &str,
+        raw: Vec<Vec<u8>>,
         kind: Option<EntryKind>,
     ) -> Result<Vec<EntryDto>, DomainError> {
-        let salt = self.salt(user_id).await?;
-        let tokens: Vec<BlindToken> = self.index.query_tokens(&salt, query);
+        let tokens = tokens(raw, MAX_QUERY_TOKENS)?;
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        // Key = hash of HMAC tokens: reveals nothing about the query text.
         let mut h = Sha256::new();
         for t in &tokens {
             h.update(t);
@@ -680,41 +568,50 @@ impl EntryService {
                 ids
             }
         };
-        let rows = self.entries.by_ids(user_id, &ids).await?;
-        self.open_all(&salt, rows)
+        Ok(self
+            .entries
+            .by_ids(user_id, &ids)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub async fn list_labels(&self, user_id: Uuid) -> Result<Vec<LabelDto>, DomainError> {
-        let salt = self.salt(user_id).await?;
-        self.labels
+        Ok(self
+            .labels
             .list(user_id)
             .await?
             .into_iter()
-            .map(|l| {
-                let name = self
-                    .cipher
-                    .decrypt(&salt, &aad("labels:name", l.id), &l.name_enc)?;
-                Ok(LabelDto {
-                    id: l.id,
-                    name: String::from_utf8(name).map_err(DomainError::internal)?,
-                })
+            .map(|l| LabelDto {
+                id: l.id,
+                name_enc: l.name_enc,
             })
-            .collect()
+            .collect())
     }
 
-    pub async fn create_label(&self, actor: &Actor, name: &str) -> Result<LabelDto, DomainError> {
-        let user_id = actor.user_id;
-        let name = clean_label(name)?;
-        let salt = self.salt(user_id).await?;
-        let id = Uuid::now_v7();
+    fn label_parts(input: LabelInput) -> Result<(Vec<u8>, BlindToken), DomainError> {
+        check_len("name_enc", &input.name_enc, MAX_LABEL_ENC)?;
+        let bidx: BlindToken = input
+            .name_bidx
+            .try_into()
+            .map_err(|_| invalid("name_bidx must be 16 bytes"))?;
+        Ok((input.name_enc, bidx))
+    }
+
+    pub async fn create_label(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+        input: LabelInput,
+    ) -> Result<LabelDto, DomainError> {
+        let (name_enc, name_bidx) = Self::label_parts(input)?;
         self.labels
             .insert(&StoredLabel {
                 id,
-                user_id,
-                name_enc: self
-                    .cipher
-                    .encrypt(&salt, &aad("labels:name", id), name.as_bytes())?,
-                name_bidx: self.index.exact_token(&salt, &name),
+                user_id: actor.user_id,
+                name_enc: name_enc.clone(),
+                name_bidx,
                 created_at: OffsetDateTime::now_utc(),
             })
             .await?;
@@ -726,24 +623,19 @@ impl EntryService {
             serde_json::Value::Null,
         )
         .await;
-        Ok(LabelDto { id, name })
+        Ok(LabelDto { id, name_enc })
     }
 
     pub async fn rename_label(
         &self,
         actor: &Actor,
         id: Uuid,
-        name: &str,
+        input: LabelInput,
     ) -> Result<LabelDto, DomainError> {
-        let user_id = actor.user_id;
-        let name = clean_label(name)?;
-        let salt = self.salt(user_id).await?;
-        let enc = self
-            .cipher
-            .encrypt(&salt, &aad("labels:name", id), name.as_bytes())?;
+        let (name_enc, name_bidx) = Self::label_parts(input)?;
         if !self
             .labels
-            .rename(user_id, id, &enc, &self.index.exact_token(&salt, &name))
+            .rename(actor.user_id, id, &name_enc, &name_bidx)
             .await?
         {
             return Err(DomainError::NotFound);
@@ -756,7 +648,7 @@ impl EntryService {
             serde_json::Value::Null,
         )
         .await;
-        Ok(LabelDto { id, name })
+        Ok(LabelDto { id, name_enc })
     }
 
     pub async fn delete_label(&self, actor: &Actor, id: Uuid) -> Result<(), DomainError> {
@@ -778,15 +670,15 @@ impl EntryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entry::{BodyFormat, ChecklistItem};
 
-    fn dto(kind: EntryKind) -> EntryDto {
+    fn stored(kind: EntryKind) -> StoredEntry {
         let now = OffsetDateTime::now_utc();
-        EntryDto {
+        StoredEntry {
             id: Uuid::now_v7(),
+            user_id: Uuid::now_v7(),
             kind,
-            title: "t".into(),
-            content: EntryContent::default(),
+            title_enc: vec![1; 40],
+            body_enc: vec![2; 80],
             color: None,
             pinned: false,
             archived: false,
@@ -815,51 +707,26 @@ mod tests {
 
     #[test]
     fn validation_rules() {
-        assert!(validate(&dto(EntryKind::Note)).is_ok());
-        assert!(validate(&dto(EntryKind::Diary)).is_ok());
-
-        let mut e = dto(EntryKind::Diary);
+        assert!(validate(&stored(EntryKind::Note)).is_ok());
+        assert!(validate(&stored(EntryKind::Diary)).is_ok());
+        let mut e = stored(EntryKind::Diary);
         e.entry_date = None;
         assert!(validate(&e).is_err(), "diary needs a date");
-        let mut e = dto(EntryKind::Note);
-        e.entry_date = Some(OffsetDateTime::now_utc().date());
-        assert!(validate(&e).is_err(), "notes have no date");
-
-        let mut e = dto(EntryKind::Note);
+        let mut e = stored(EntryKind::Note);
         e.color = Some("chartreuse".into());
         assert!(validate(&e).is_err());
-        e.color = Some("teal".into());
-        assert!(validate(&e).is_ok());
-
-        let mut e = dto(EntryKind::Note);
-        e.title = "x".repeat(MAX_TITLE + 1);
-        assert!(validate(&e).is_err());
-
-        let mut e = dto(EntryKind::Note);
-        let item = ChecklistItem {
-            id: Uuid::now_v7(),
-            text: "a".into(),
-            checked: false,
-        };
-        e.content.format = BodyFormat::Checklist;
-        e.content.items = vec![item.clone(), item];
-        assert!(validate(&e).is_err(), "duplicate item ids");
+        let mut e = stored(EntryKind::Note);
+        e.body_enc = vec![0; MAX_BODY_ENC + 1];
+        assert!(validate(&e).is_err(), "ciphertext size cap");
+        e.body_enc = vec![];
+        assert!(validate(&e).is_err(), "empty ciphertext is malformed");
     }
 
     #[test]
-    fn index_text_covers_title_text_items_and_mood() {
-        let mut e = dto(EntryKind::Diary);
-        e.title = "Liburan".into();
-        e.content.text = "ke pantai".into();
-        e.content.items = vec![ChecklistItem {
-            id: Uuid::now_v7(),
-            text: "sunscreen".into(),
-            checked: true,
-        }];
-        e.content.mood = Some("happy".into());
-        let s = index_text(&e);
-        for w in ["Liburan", "pantai", "sunscreen", "happy"] {
-            assert!(s.contains(w), "{w}");
-        }
+    fn tokens_are_checked_and_deduplicated() {
+        let t = tokens(vec![vec![1; 16], vec![1; 16], vec![2; 16]], 10).unwrap();
+        assert_eq!(t.len(), 2);
+        assert!(tokens(vec![vec![1; 15]], 10).is_err());
+        assert!(tokens(vec![vec![1; 16]; 11], 10).is_err());
     }
 }

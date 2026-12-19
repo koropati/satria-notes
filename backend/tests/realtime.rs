@@ -89,11 +89,13 @@ async fn tabs_receive_deltas_and_other_users_do_not(db: PgPool) {
             Method::POST,
             "/api/v1/entries",
             &[("authorization", &alice), ("x-client-id", "tab-a")],
-            Some(json!({"kind": "note", "title": "Sangat rahasia", "content": {"format": "checklist", "items": [{"text": "beli kado"}]}})),
+            Some(
+                json!({"id": uuid::Uuid::now_v7(), "kind": "note", "title_enc": "c2VhbGVk",
+                        "body_enc": "c2VhbGVk", "tokens": []}),
+            ),
         )
         .await;
     let id = created.body["id"].as_str().unwrap();
-    let item = created.body["content"]["items"][0]["id"].as_str().unwrap();
 
     for ws in [&mut tab_a, &mut tab_b] {
         let e = next(ws).await;
@@ -103,22 +105,26 @@ async fn tabs_receive_deltas_and_other_users_do_not(db: PgPool) {
         );
         assert_eq!(e["origin"], "tab-a", "lets tab A ignore its own echo");
         assert!(
-            !e.to_string().contains("rahasia"),
-            "events carry no content"
+            !e.to_string().contains("c2VhbGVk"),
+            "events carry no content, not even ciphertext"
         );
     }
     assert!(silent(&mut bob_ws).await, "bob sees nothing of alice");
 
+    // A content edit (e.g. ticking a checklist item, re-encrypted on the client) from tab B.
     t.call(
-        Method::POST,
-        &format!("/api/v1/entries/{id}/checklist/{item}/toggle"),
+        Method::PATCH,
+        &format!("/api/v1/entries/{id}"),
         &[("authorization", &alice), ("x-client-id", "tab-b")],
-        None,
+        Some(json!({"version": 1, "title_enc": "bmV3", "body_enc": "bmV3", "tokens": []})),
     )
     .await;
     let e = next(&mut tab_a).await;
-    assert_eq!(e["type"], "checklist.toggled");
-    assert_eq!(e["patch"], json!({"item_id": item, "checked": true}));
+    assert_eq!(e["type"], "entry.updated");
+    assert_eq!(
+        e["patch"]["content_changed"], true,
+        "tells clients to refetch"
+    );
     assert_eq!(e["origin"], "tab-b");
     assert_eq!(e["version"], 2);
 
@@ -129,7 +135,7 @@ async fn tabs_receive_deltas_and_other_users_do_not(db: PgPool) {
         None,
     )
     .await;
-    assert_eq!(next(&mut tab_b).await["type"], "checklist.toggled");
+    assert_eq!(next(&mut tab_b).await["type"], "entry.updated");
     let e = next(&mut tab_b).await;
     assert_eq!(e["type"], "entry.trashed");
     assert!(e.get("origin").is_none(), "no X-Client-Id → no origin");
@@ -183,7 +189,8 @@ async fn events_cross_instances_through_redis(db: PgPool) {
             Method::POST,
             "/api/v1/labels",
             &[("authorization", &alice)],
-            Some(json!({"name": "Kerja"})),
+            Some(json!({"id": uuid::Uuid::now_v7(), "name_enc": "c2VhbGVk",
+                        "name_bidx": "AAAAAAAAAAAAAAAAAAAAAA=="})),
         )
         .await;
     let e = next(&mut ws).await;

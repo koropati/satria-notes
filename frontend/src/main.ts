@@ -4,8 +4,9 @@ import { createApp } from 'vue'
 
 import { SERVICES } from '@/application/container'
 import type { Services } from '@/application/ports'
-import { HttpAuthGateway, HttpEntryRepository, HttpLabelRepository } from '@/infrastructure/api'
+import { EncryptedEntryRepository, EncryptedLabelRepository, HttpAuthGateway } from '@/infrastructure/api'
 import { HttpClient } from '@/infrastructure/http'
+import { KeyRing } from '@/infrastructure/keyring'
 import { LocalPreferenceStore } from '@/infrastructure/prefs'
 import { WsRealtimeChannel } from '@/infrastructure/realtime'
 import App from '@/presentation/App.vue'
@@ -14,11 +15,13 @@ import './styles.css'
 
 const clientId = crypto.randomUUID()
 const http = new HttpClient(import.meta.env.VITE_API_BASE ?? '', clientId)
+// One key ring shared by the auth gateway (fills it) and the repositories (encrypt/decrypt).
+const keys = new KeyRing()
 
 const services: Services = {
-  auth: new HttpAuthGateway(http),
-  entries: new HttpEntryRepository(http),
-  labels: new HttpLabelRepository(http),
+  auth: new HttpAuthGateway(http, keys),
+  entries: new EncryptedEntryRepository(http, keys),
+  labels: new EncryptedLabelRepository(http, keys),
   realtime: new WsRealtimeChannel(http),
   prefs: new LocalPreferenceStore(),
   clientId,

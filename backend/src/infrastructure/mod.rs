@@ -1,5 +1,5 @@
 pub mod captcha;
-pub mod crypto;
+pub mod client_kdf;
 pub mod jwt;
 pub mod link_fetcher;
 pub mod mailer;
