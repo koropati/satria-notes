@@ -11,6 +11,7 @@ export const router = createRouter({
       meta: { auth: true },
       children: [
         { path: '', name: 'notes', component: () => import('./views/NotesView.vue'), props: { view: 'active' } },
+        { path: 'reminders', name: 'reminders', component: () => import('./views/NotesView.vue'), props: { view: 'reminders' } },
         { path: 'archive', name: 'archive', component: () => import('./views/NotesView.vue'), props: { view: 'archived' } },
         { path: 'trash', name: 'trash', component: () => import('./views/NotesView.vue'), props: { view: 'trash' } },
         {

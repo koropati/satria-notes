@@ -18,6 +18,8 @@ export default defineConfig({
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/healthz/, /^\/readyz/],
         runtimeCaching: [],
+        // Reminder notifications (push + click handlers).
+        importScripts: ['/push-sw.js'],
       },
       manifest: {
         name: 'Satria Notes',

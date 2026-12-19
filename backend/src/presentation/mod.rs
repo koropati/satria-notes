@@ -3,6 +3,7 @@ pub mod auth;
 pub mod entries;
 pub mod error;
 pub mod media;
+pub mod push;
 pub mod web;
 pub mod ws;
 
@@ -34,6 +35,7 @@ pub struct AppState {
     pub entries: Arc<EntryService>,
     pub media: Arc<MediaService>,
     pub profile: Arc<ProfileService>,
+    pub reminders: Arc<crate::application::reminders::ReminderService>,
     pub hub: Arc<Hub>,
     pub limiter: Arc<dyn RateLimiter>,
     pub trust_proxy: bool,
@@ -85,6 +87,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(entries::rename_label).delete(entries::delete_label),
         )
         .route("/search", post(entries::search))
+        .route("/push/key", get(push::key))
+        .route(
+            "/push/subscriptions",
+            post(push::subscribe).delete(push::unsubscribe),
+        )
         .route("/ws/ticket", post(ws::ticket))
         .route(
             "/media",

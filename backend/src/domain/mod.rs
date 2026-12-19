@@ -8,6 +8,7 @@ pub mod entry;
 mod error;
 pub mod events;
 pub mod media;
+pub mod push;
 mod user;
 
 pub use error::DomainError;

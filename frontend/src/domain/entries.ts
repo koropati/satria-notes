@@ -9,7 +9,9 @@ export function matchesFeed(e: Entry, f: FeedFilter): boolean {
   const inView =
     f.view === 'trash'
       ? e.trashed_at !== null
-      : e.trashed_at === null && e.archived === (f.view === 'archived')
+      : f.view === 'reminders'
+        ? e.trashed_at === null && e.reminder_at !== null
+        : e.trashed_at === null && e.archived === (f.view === 'archived')
   return inView && (!f.kind || e.kind === f.kind) && (!f.label || e.label_ids.includes(f.label))
 }
 

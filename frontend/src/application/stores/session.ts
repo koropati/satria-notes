@@ -9,7 +9,7 @@ import type { AuthResult } from '../ports'
 type Status = 'unknown' | 'anonymous' | 'locked' | 'authenticated'
 
 export const useSessionStore = defineStore('session', () => {
-  const { auth } = useServices()
+  const { auth, notifications } = useServices()
   const user = ref<User | null>(null)
   const status = ref<Status>('unknown')
   /** Shown once after sign-up / first key setup / reset-without-recovery; never persisted. */
@@ -53,6 +53,8 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   async function logout() {
+    // This device must stop receiving the account's reminders.
+    await notifications.disable().catch(() => undefined)
     try {
       await auth.logout()
     } finally {

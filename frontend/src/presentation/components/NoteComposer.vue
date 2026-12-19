@@ -6,14 +6,18 @@ import { nextTick, ref, watch } from 'vue'
 import { useEntriesStore } from '@/application/stores/entries'
 import { useUiStore } from '@/application/stores/ui'
 import { convertFormat, emptyContent, isBlank } from '@/domain/entries'
+import { reminderPresets } from '@/domain/reminders'
 import type { EntryContent, NoteColor } from '@/domain/types'
 import { useClickOutside } from '../composables/dom'
 import { NOTE_COLOR_CLASS } from '../noteColors'
 import ChecklistEditor from './ChecklistEditor.vue'
 import ColorPicker from './ColorPicker.vue'
 import LabelPicker from './LabelPicker.vue'
+import ReminderChip from './ReminderChip.vue'
+import ReminderPicker from './ReminderPicker.vue'
 
-const props = defineProps<{ label?: string }>()
+/** `withReminder`: the Reminders view, where new notes start with tomorrow 08:00 (like Keep). */
+const props = defineProps<{ label?: string; withReminder?: boolean }>()
 const store = useEntriesStore()
 const ui = useUiStore()
 const expanded = ref(false)
@@ -22,6 +26,7 @@ const content = ref<EntryContent>(emptyContent())
 const color = ref<NoteColor | null>(null)
 const pinned = ref(false)
 const labelIds = ref<string[]>([])
+const reminderAt = ref<string | null>(null)
 const root = ref<HTMLElement | null>(null)
 const body = ref<HTMLTextAreaElement | null>(null)
 
@@ -31,6 +36,7 @@ function reset() {
   color.value = null
   pinned.value = false
   labelIds.value = props.label ? [props.label] : []
+  reminderAt.value = props.withReminder ? (reminderPresets().find((p) => p.label === 'Besok')?.at.toISOString() ?? null) : null
 }
 reset()
 
@@ -52,6 +58,7 @@ async function close() {
     color: color.value,
     pinned: pinned.value,
     label_ids: labelIds.value,
+    reminder_at: reminderAt.value,
   }
   reset()
   try {
@@ -63,6 +70,7 @@ async function close() {
     color.value = draft.color
     pinned.value = draft.pinned
     labelIds.value = draft.label_ids
+    reminderAt.value = draft.reminder_at
     expanded.value = true
     ui.toast(e instanceof Error ? e.message : 'Gagal menyimpan catatan', 'error')
   }
@@ -115,7 +123,11 @@ watch(() => props.label, reset)
           @input="grow"
         />
       </div>
+      <div v-if="reminderAt" class="px-4 pb-2">
+        <ReminderChip :at="reminderAt" removable @remove="reminderAt = null" />
+      </div>
       <div class="flex items-center gap-0.5 px-2 pb-2">
+        <ReminderPicker v-model="reminderAt" />
         <ColorPicker v-model="color" />
         <LabelPicker v-model="labelIds" />
         <button

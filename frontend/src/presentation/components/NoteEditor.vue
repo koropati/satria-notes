@@ -13,6 +13,8 @@ import { NOTE_COLOR_CLASS } from '../noteColors'
 import ChecklistEditor from './ChecklistEditor.vue'
 import ColorPicker from './ColorPicker.vue'
 import LabelPicker from './LabelPicker.vue'
+import ReminderChip from './ReminderChip.vue'
+import ReminderPicker from './ReminderPicker.vue'
 import MarkdownView from './MarkdownView.vue'
 
 const props = defineProps<{ id: string | null }>()
@@ -186,11 +188,15 @@ onBeforeUnmount(() => void flush())
         />
       </div>
 
+      <div v-if="entry.reminder_at" class="px-5 pb-2">
+        <ReminderChip :at="entry.reminder_at" :removable="!trashed" @remove="act((e) => store.setReminder(e, null), 'Pengingat dihapus')" />
+      </div>
       <div class="flex items-center gap-0.5 border-t border-stone-900/8 px-3 py-2 dark:border-white/8">
         <template v-if="trashed">
           <button class="btn-ghost" @click="act((e) => store.restore(e), 'Dipulihkan')"><RotateCcw class="size-4" /> Pulihkan</button>
         </template>
         <template v-else>
+          <ReminderPicker :model-value="entry.reminder_at" @update:model-value="(at) => act((e) => store.setReminder(e, at))" />
           <ColorPicker :model-value="entry.color" @update:model-value="(c) => act((e) => store.setColor(e, c))" />
           <LabelPicker :model-value="entry.label_ids" @update:model-value="(ids) => act((e) => store.setLabels(e, ids))" />
           <button class="icon-btn" :aria-label="entry.archived ? 'Keluarkan dari arsip' : 'Arsipkan'" @click="act((e) => store.setArchived(e, !e.archived), entry.archived ? 'Dikeluarkan dari arsip' : 'Diarsipkan', true)">

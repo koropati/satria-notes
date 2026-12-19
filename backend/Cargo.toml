@@ -37,6 +37,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "c
 scraper = "0.29"
 bytes = "1"
 subtle = "2.6"
+p256 = { version = "0.14", features = ["ecdh", "pkcs8"] }
+aes-gcm = "0.11"
 
 [profile.release]
 lto = "thin"

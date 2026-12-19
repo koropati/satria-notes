@@ -4,3 +4,4 @@ pub mod b64;
 pub mod entries;
 pub mod media;
 pub mod profile;
+pub mod reminders;

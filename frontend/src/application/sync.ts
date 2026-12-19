@@ -14,6 +14,10 @@ export function useRealtimeSync() {
 
   realtime.connect({
     event(e) {
+      if (e.type === 'reminder.fired') {
+        const title = e.id ? entries.byId.get(e.id)?.title : undefined
+        return ui.toast(`Pengingat: ${title || 'catatan'}`)
+      }
       if (e.origin === clientId) return
       if (e.type === 'labels.changed') void labels.load()
       else void entries.applyEvent(e)

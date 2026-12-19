@@ -94,6 +94,20 @@ async fn run(seed_only: bool) -> Result<(), BoxError> {
         }
     });
 
+    // Reminder notifications: claim due reminders every 30 s (safe with several instances).
+    let reminders = state.reminders.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            every.tick().await;
+            match reminders.tick().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(fired = n, "reminders fired"),
+                Err(e) => tracing::warn!(error = %e, "reminder tick failed"),
+            }
+        }
+    });
+
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");

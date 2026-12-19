@@ -8,6 +8,8 @@ pub mod password;
 pub mod pg_admin;
 pub mod pg_entries;
 pub mod pg_media;
+pub mod pg_push;
 pub mod pg_users;
 pub mod realtime;
 pub mod redis_store;
+pub mod web_push;

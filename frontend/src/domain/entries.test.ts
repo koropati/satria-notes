@@ -15,6 +15,7 @@ const base: Entry = {
   archived: false,
   trashed_at: null,
   entry_date: null,
+  reminder_at: null,
   version: 1,
   label_ids: [],
   created_at: '2026-12-01T00:00:00Z',

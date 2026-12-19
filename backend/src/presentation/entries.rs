@@ -41,8 +41,9 @@ pub async fn list(
 ) -> ApiResult<Json<Page>> {
     let view = match p.view.as_deref() {
         None => EntryView::Active,
-        Some(v) => EntryView::parse(v)
-            .ok_or_else(|| DomainError::Validation("view is active, archived or trash".into()))?,
+        Some(v) => EntryView::parse(v).ok_or_else(|| {
+            DomainError::Validation("view is active, archived, trash or reminders".into())
+        })?,
     };
     Ok(Json(
         s.entries

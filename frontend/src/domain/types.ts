@@ -44,7 +44,7 @@ export interface SystemMetrics {
 
 export type EntryKind = 'note' | 'diary'
 export type BodyFormat = 'text' | 'markdown' | 'checklist'
-export type EntryView = 'active' | 'archived' | 'trash'
+export type EntryView = 'active' | 'archived' | 'trash' | 'reminders'
 
 export interface ChecklistItem {
   id: string
@@ -83,6 +83,8 @@ export interface Entry {
   archived: boolean
   trashed_at: string | null
   entry_date: string | null
+  /** When to notify (ISO 8601); `null` = no reminder. */
+  reminder_at: string | null
   version: number
   label_ids: string[]
   created_at: string
@@ -97,6 +99,7 @@ export interface NewEntry {
   pinned?: boolean
   entry_date?: string | null
   label_ids?: string[]
+  reminder_at?: string | null
 }
 
 /** `version` is required whenever title/content/entry_date change. */
@@ -108,6 +111,8 @@ export interface EntryPatch {
   pinned?: boolean
   archived?: boolean
   entry_date?: string
+  /** `null` removes the reminder; a new time re-arms the notification. */
+  reminder_at?: string | null
 }
 
 export interface Page<T> {
