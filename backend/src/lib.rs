@@ -17,7 +17,7 @@ use config::Config;
 use domain::auth::Mailer;
 use infrastructure::{
     captcha, client_kdf, jwt, link_fetcher, mailer, media_store, password, pg_admin, pg_entries,
-    pg_media, pg_users, realtime, redis_store,
+    pg_media, pg_push, pg_users, realtime, redis_store, web_push,
 };
 use presentation::AppState;
 
@@ -55,6 +55,20 @@ pub async fn wire(
         fetcher: Arc::new(link_fetcher::SafeFetcher::new()?),
         events: Arc::new(redis.clone()),
     };
+    let contact = if config.public_url.starts_with("https://") {
+        config.public_url.clone()
+    } else {
+        "mailto:notes@localhost".into()
+    };
+    let reminders = application::reminders::ReminderService {
+        entries: entry_repo.clone(),
+        subscriptions: Arc::new(pg_push::PgPushSubscriptions(db.clone())),
+        sender: Arc::new(web_push::WebPushSender::new(
+            &derive_label(secret, b"vapid"),
+            contact,
+        )?),
+        events: Arc::new(redis.clone()),
+    };
     let entries = EntryService {
         entries: entry_repo,
         labels: Arc::new(pg_entries::PgLabelRepository(db.clone())),
@@ -89,6 +103,7 @@ pub async fn wire(
         entries: Arc::new(entries),
         media: Arc::new(media),
         profile: Arc::new(profile),
+        reminders: Arc::new(reminders),
         hub,
         trust_proxy: config.trust_proxy,
         secure_cookies: config.public_url.starts_with("https://"),

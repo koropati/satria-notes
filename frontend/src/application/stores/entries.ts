@@ -129,6 +129,7 @@ export const useEntriesStore = defineStore('entries', () => {
   const togglePin = (e: Entry) => setMeta(e.id, { pinned: !e.pinned })
   const setColor = (e: Entry, color: Entry['color']) => setMeta(e.id, { color: color ?? '' })
   const setArchived = (e: Entry, archived: boolean) => setMeta(e.id, { archived, pinned: false })
+  const setReminder = (e: Entry, at: string | null) => setMeta(e.id, { reminder_at: at })
 
   const trash = (e: Entry) =>
     optimistic(e.id, { trashed_at: now(), pinned: false }, () => repo.trash(e.id))
@@ -213,6 +214,7 @@ export const useEntriesStore = defineStore('entries', () => {
     togglePin,
     setColor,
     setArchived,
+    setReminder,
     trash,
     restore,
     purge,

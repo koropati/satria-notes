@@ -48,6 +48,8 @@ pub struct EntryDto {
     pub trashed_at: Option<OffsetDateTime>,
     #[serde(with = "iso_date::option")]
     pub entry_date: Option<Date>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub reminder_at: Option<OffsetDateTime>,
     pub version: i32,
     pub label_ids: Vec<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
@@ -68,6 +70,7 @@ impl From<StoredEntry> for EntryDto {
             archived: s.archived,
             trashed_at: s.trashed_at,
             entry_date: s.entry_date,
+            reminder_at: s.reminder_at,
             version: s.version,
             label_ids: s.label_ids,
             created_at: s.created_at,
@@ -95,6 +98,15 @@ pub struct NewEntry {
     pub entry_date: Option<Date>,
     #[serde(default)]
     pub label_ids: Vec<Uuid>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub reminder_at: Option<OffsetDateTime>,
+}
+
+/// `Some(None)` = clear (JSON `null`); absent = unchanged.
+fn set_or_clear<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<OffsetDateTime>>, D::Error> {
+    time::serde::rfc3339::option::deserialize(d).map(Some)
 }
 
 /// A content edit sends `title_enc`, `body_enc` and `tokens` together with the `version` it was
@@ -114,6 +126,9 @@ pub struct EntryPatch {
     pub archived: Option<bool>,
     #[serde(default, with = "iso_date::option")]
     pub entry_date: Option<Date>,
+    /// A new time re-arms the notification; `null` removes the reminder.
+    #[serde(default, deserialize_with = "set_or_clear")]
+    pub reminder_at: Option<Option<OffsetDateTime>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,6 +197,11 @@ fn validate(e: &StoredEntry) -> Result<(), DomainError> {
             "color must be one of {}",
             COLORS.join(", ")
         )));
+    }
+    if let Some(at) = e.reminder_at
+        && !(2000..=2200).contains(&at.year())
+    {
+        return Err(invalid("reminder_at is out of range"));
     }
     match (e.kind, e.entry_date) {
         (EntryKind::Diary, None) => Err(invalid("diary entries need an entry_date")),
@@ -255,6 +275,7 @@ impl EntryService {
             archived: false,
             trashed_at: None,
             entry_date: new.entry_date,
+            reminder_at: new.reminder_at,
             version: 1,
             label_ids: vec![],
             created_at: now,
@@ -414,6 +435,9 @@ impl EntryService {
                 if patch.entry_date.is_some() {
                     e.entry_date = patch.entry_date;
                 }
+                if let Some(r) = patch.reminder_at {
+                    e.reminder_at = r;
+                }
                 Ok(())
             })
             .await?;
@@ -422,6 +446,7 @@ impl EntryService {
             "archived": dto.archived,
             "color": dto.color,
             "entry_date": dto.entry_date.map(|d| d.to_string()),
+            "reminder_at": dto.reminder_at.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()),
             "content_changed": content_changed,
         });
         self.changed(actor, "entry.updated", Some(id), Some(dto.version), delta)
@@ -684,6 +709,7 @@ mod tests {
             archived: false,
             trashed_at: None,
             entry_date: (kind == EntryKind::Diary).then(|| now.date()),
+            reminder_at: None,
             version: 1,
             label_ids: vec![],
             created_at: now,

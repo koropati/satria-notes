@@ -104,7 +104,8 @@ POST entries {id,kind,title_enc,body_enc,tokens,…}   GET|PATCH|DELETE entries/
      (content PATCH = title_enc+body_enc+tokens+version, 409 on conflict; metadata needs no version)
 POST entries/{id}/restore   DELETE entries/{id}/purge   POST entries/trash/empty
 GET|POST labels {id,name_enc,name_bidx}   PATCH|DELETE labels/{id}   PUT entries/{id}/labels
-POST search {tokens,kind}
+POST search {tokens,kind}       (entries: view=reminders; reminder_at on create/PATCH, null clears)
+GET  push/key   POST|DELETE push/subscriptions (PushSubscription JSON / {endpoint})
 POST media (multipart id, entry_id, mime, width, height, original, thumb, caption_enc)
 GET  media/{id}/original|thumb (ciphertext, owner only)   PATCH|DELETE media/{id}
 GET  entries/{id}/media      POST link-preview {url} → {title, description, site_name, image, icon}
@@ -118,6 +119,13 @@ GET  /healthz   /readyz
   (AAD `media:original|thumb|caption:{id}`); the server stores opaque blobs (filesystem;
   S3-ready trait), caps sizes, refuses to overwrite an existing id, and serves ciphertext only to
   the owner. GC (startup + every 6 h) removes files left by entry/account deletion.
+- **Reminders:** `reminder_at` is plaintext metadata (the server must know when). Every 30 s
+  each instance claims due rows (`FOR UPDATE SKIP LOCKED`, so a reminder fires once), publishes
+  `reminder.fired` and sends Web Push (RFC 8291 aes128gcm + RFC 8292 VAPID; key derived from the
+  server secret) to the owner's devices. The payload holds the *encrypted* title; the service
+  worker (`public/push-sw.js`) opens it with the device key from IndexedDB, so push services see
+  no content. Subscriptions are accepted only for the browsers' push service hosts (no SSRF);
+  404/410 answers delete them. Changing the time re-arms; other edits do not.
 - **Link previews:** stateless. Only http(s) on 80/443; IP literals and every DNS answer must be
   public (loopback, RFC 1918, link-local/metadata, CGNAT, ULA, 6to4, mapped IPv4 refused); the
   connection goes only to vetted addresses; ≤3 redirects, each re-checked; no proxy; 8 s, 1 MB

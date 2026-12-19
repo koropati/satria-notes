@@ -9,6 +9,7 @@ import { EncryptedEntryRepository, EncryptedLabelRepository, HttpAuthGateway } f
 import { HttpClient } from '@/infrastructure/http'
 import { KeyRing } from '@/infrastructure/keyring'
 import { LocalPreferenceStore } from '@/infrastructure/prefs'
+import { WebPushNotifications } from '@/infrastructure/push'
 import { WsRealtimeChannel } from '@/infrastructure/realtime'
 import App from '@/presentation/App.vue'
 import { router } from '@/presentation/router'
@@ -22,6 +23,7 @@ const keys = new KeyRing()
 const services: Services = {
   auth: new HttpAuthGateway(http, keys),
   profile: new HttpProfileGateway(http, keys),
+  notifications: new WebPushNotifications(http),
   admin: new HttpAdminGateway(http),
   entries: new EncryptedEntryRepository(http, keys),
   labels: new EncryptedLabelRepository(http, keys),

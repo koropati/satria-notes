@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use super::pg_users::db_err;
 use crate::domain::entry::{
-    EntryKind, EntryRepository, EntryView, LabelRepository, ListQuery, StoredEntry, StoredLabel,
+    DueReminder, EntryKind, EntryRepository, EntryView, LabelRepository, ListQuery, StoredEntry,
+    StoredLabel,
 };
 use crate::domain::{BlindToken, DomainError};
 
@@ -24,6 +25,7 @@ struct EntryRow {
     archived: bool,
     trashed_at: Option<OffsetDateTime>,
     entry_date: Option<Date>,
+    reminder_at: Option<OffsetDateTime>,
     version: i32,
     label_ids: Vec<Uuid>,
     created_at: OffsetDateTime,
@@ -44,6 +46,7 @@ impl TryFrom<EntryRow> for StoredEntry {
             archived: r.archived,
             trashed_at: r.trashed_at,
             entry_date: r.entry_date,
+            reminder_at: r.reminder_at,
             version: r.version,
             label_ids: r.label_ids,
             created_at: r.created_at,
@@ -53,7 +56,7 @@ impl TryFrom<EntryRow> for StoredEntry {
 }
 
 const SELECT: &str = "SELECT e.id, e.user_id, e.kind::text AS kind, e.title_enc, e.body_enc, \
-    e.color, e.pinned, e.archived, e.trashed_at, e.entry_date, e.version, \
+    e.color, e.pinned, e.archived, e.trashed_at, e.entry_date, e.reminder_at, e.version, \
     ARRAY(SELECT label_id FROM entry_labels el WHERE el.entry_id = e.id) AS label_ids, \
     e.created_at, e.updated_at FROM entries e ";
 
@@ -91,12 +94,37 @@ async fn replace_tokens(
 
 #[async_trait]
 impl EntryRepository for PgEntryRepository {
+    async fn fire_due(&self, limit: i64) -> Result<Vec<DueReminder>, DomainError> {
+        // SKIP LOCKED: concurrent instances each claim different rows; none is sent twice.
+        let rows: Vec<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "UPDATE entries e SET reminder_fired_at = now()
+             FROM (SELECT id FROM entries
+                   WHERE reminder_at <= now() AND reminder_fired_at IS NULL AND trashed_at IS NULL
+                   ORDER BY reminder_at LIMIT $1 FOR UPDATE SKIP LOCKED) due
+             WHERE e.id = due.id
+             RETURNING e.user_id, e.id, e.title_enc",
+        )
+        .bind(limit)
+        .fetch_all(&self.0)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(user_id, entry_id, title_enc)| DueReminder {
+                user_id,
+                entry_id,
+                title_enc,
+            })
+            .collect())
+    }
+
     async fn insert(&self, e: &StoredEntry, tokens: &[BlindToken]) -> Result<(), DomainError> {
         let mut tx = self.0.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO entries (id, user_id, kind, title_enc, body_enc, color, pinned, archived,
-                                  trashed_at, entry_date, version, created_at, updated_at)
-             VALUES ($1, $2, $3::entry_kind, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                  trashed_at, entry_date, version, created_at, updated_at,
+                                  reminder_at)
+             VALUES ($1, $2, $3::entry_kind, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(e.id)
         .bind(e.user_id)
@@ -111,6 +139,7 @@ impl EntryRepository for PgEntryRepository {
         .bind(e.version)
         .bind(e.created_at)
         .bind(e.updated_at)
+        .bind(e.reminder_at)
         .execute(&mut *tx)
         .await
         .map_err(|e| match e {
@@ -147,6 +176,9 @@ impl EntryRepository for PgEntryRepository {
         let updated = sqlx::query(
             "UPDATE entries SET title_enc = $3, body_enc = $4, color = $5, pinned = $6,
                     archived = $7, trashed_at = $8, entry_date = $9,
+                    reminder_fired_at = CASE WHEN reminder_at IS DISTINCT FROM $11
+                                             THEN NULL ELSE reminder_fired_at END,
+                    reminder_at = $11,
                     version = version + 1, updated_at = now()
              WHERE id = $1 AND user_id = $2 AND version = $10",
         )
@@ -160,6 +192,7 @@ impl EntryRepository for PgEntryRepository {
         .bind(e.trashed_at)
         .bind(e.entry_date)
         .bind(e.version)
+        .bind(e.reminder_at)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?
@@ -181,6 +214,9 @@ impl EntryRepository for PgEntryRepository {
             EntryView::Active => b.push(" AND e.trashed_at IS NULL AND NOT e.archived"),
             EntryView::Archived => b.push(" AND e.trashed_at IS NULL AND e.archived"),
             EntryView::Trash => b.push(" AND e.trashed_at IS NOT NULL"),
+            EntryView::Reminders => {
+                b.push(" AND e.trashed_at IS NULL AND e.reminder_at IS NOT NULL")
+            }
         };
         if let Some(kind) = q.kind {
             b.push(" AND e.kind = ")

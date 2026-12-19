@@ -36,6 +36,8 @@ pub enum EntryView {
     Active,
     Archived,
     Trash,
+    /// Not trashed, with a reminder (archived included, like Keep).
+    Reminders,
 }
 
 impl EntryView {
@@ -44,6 +46,7 @@ impl EntryView {
             "active" => Some(EntryView::Active),
             "archived" => Some(EntryView::Archived),
             "trash" => Some(EntryView::Trash),
+            "reminders" => Some(EntryView::Reminders),
             _ => None,
         }
     }
@@ -78,14 +81,25 @@ pub struct StoredEntry {
     pub archived: bool,
     pub trashed_at: Option<OffsetDateTime>,
     pub entry_date: Option<Date>,
+    pub reminder_at: Option<OffsetDateTime>,
     pub version: i32,
     pub label_ids: Vec<Uuid>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
 
+/// A reminder that just came due (claimed once, even with several server instances).
+#[derive(Debug, Clone)]
+pub struct DueReminder {
+    pub user_id: Uuid,
+    pub entry_id: Uuid,
+    pub title_enc: Vec<u8>,
+}
+
 #[async_trait]
 pub trait EntryRepository: Send + Sync {
+    /// Marks up to `limit` due reminders as fired and returns them.
+    async fn fire_due(&self, limit: i64) -> Result<Vec<DueReminder>, DomainError>;
     async fn insert(&self, e: &StoredEntry, tokens: &[BlindToken]) -> Result<(), DomainError>;
     async fn get(&self, user_id: Uuid, id: Uuid) -> Result<Option<StoredEntry>, DomainError>;
     /// Writes `e` if the stored version still equals `e.version`; bumps version and

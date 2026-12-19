@@ -209,6 +209,7 @@ interface EntryWire {
   archived: boolean
   trashed_at: string | null
   entry_date: string | null
+  reminder_at: string | null
   version: number
   label_ids: string[]
   created_at: string

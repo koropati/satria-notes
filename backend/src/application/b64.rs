@@ -67,3 +67,15 @@ pub mod list {
         }
     }
 }
+
+/// Unpadded base64url, as browsers emit in `PushSubscription.toJSON()`.
+pub mod url {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde::{Deserialize, Deserializer, de::Error};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        URL_SAFE_NO_PAD
+            .decode(String::deserialize(d)?.trim_end_matches('='))
+            .map_err(|_| D::Error::custom("invalid base64url"))
+    }
+}

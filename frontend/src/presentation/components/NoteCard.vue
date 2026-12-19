@@ -10,6 +10,8 @@ import type { Entry } from '@/domain/types'
 import { NOTE_COLOR_CLASS } from '../noteColors'
 import ColorPicker from './ColorPicker.vue'
 import MarkdownView from './MarkdownView.vue'
+import ReminderChip from './ReminderChip.vue'
+import ReminderPicker from './ReminderPicker.vue'
 
 const props = defineProps<{ entry: Entry; layout: 'grid' | 'list' }>()
 const emit = defineEmits<{ open: [string] }>()
@@ -77,7 +79,8 @@ function purge() {
         {{ plainPreview(e, 1200) }}
       </p>
       <p v-if="!e.title && !e.content.text && !e.content.items.length" class="text-sm text-stone-400">Catatan kosong</p>
-      <div v-if="chips.length" class="mt-2 flex flex-wrap gap-1">
+      <div v-if="chips.length || e.reminder_at" class="mt-2 flex flex-wrap gap-1">
+        <ReminderChip v-if="e.reminder_at" :at="e.reminder_at" :removable="!trashed" @remove="run(() => store.setReminder(e, null), 'Pengingat dihapus')" />
         <span v-for="l in chips" :key="l.id" class="rounded-full bg-stone-900/8 px-2 py-0.5 text-xs dark:bg-white/10">{{ l.name }}</span>
       </div>
     </div>
@@ -108,6 +111,7 @@ function purge() {
         </button>
       </template>
       <template v-else>
+        <ReminderPicker :model-value="e.reminder_at" @update:model-value="(at) => run(() => store.setReminder(e, at))" />
         <ColorPicker :model-value="e.color" @update:model-value="(c) => run(() => store.setColor(e, c))" />
         <button
           class="icon-btn"

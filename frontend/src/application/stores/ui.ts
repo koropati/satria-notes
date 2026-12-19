@@ -19,6 +19,8 @@ export const useUiStore = defineStore('ui', () => {
   const { prefs } = useServices()
   const theme = ref<Theme>((prefs.get('theme') as Theme | null) ?? 'system')
   const layout = ref<Layout>((prefs.get('layout') as Layout | null) ?? 'grid')
+  /** Desktop sidebar shows icons only (expands while hovered), like Keep. */
+  const navCollapsed = ref(prefs.get('nav') === 'collapsed')
   const connection = ref<ConnectionState>('connecting')
   const save = ref<SaveState>('idle')
   const paletteOpen = ref(false)
@@ -30,6 +32,7 @@ export const useUiStore = defineStore('ui', () => {
 
   watch(theme, (t) => prefs.set('theme', t))
   watch(layout, (l) => prefs.set('layout', l))
+  watch(navCollapsed, (c) => prefs.set('nav', c ? 'collapsed' : 'expanded'))
 
   function toast(message: string, tone: Toast['tone'] = 'info', action?: Toast['action']) {
     const id = nextToast++
@@ -43,6 +46,7 @@ export const useUiStore = defineStore('ui', () => {
 
   return {
     theme,
+    navCollapsed,
     layout,
     connection,
     save,

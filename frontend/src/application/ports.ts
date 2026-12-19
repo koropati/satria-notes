@@ -78,6 +78,18 @@ export interface AdminGateway {
   remove(id: string): Promise<void>
 }
 
+/** `unsupported`: no service worker/push here (dev server, old browser, iOS outside the
+ *  installed app). `denied`: blocked in browser settings. */
+export type NotifyStatus = 'unsupported' | 'denied' | 'off' | 'on'
+
+/** Reminder notifications on this device (Web Push). */
+export interface ReminderNotifications {
+  status(): Promise<NotifyStatus>
+  /** Must be called from a click (the browser asks for permission). */
+  enable(): Promise<NotifyStatus>
+  disable(): Promise<void>
+}
+
 export interface EntryRepository {
   list(filter: FeedFilter, cursor?: string | null): Promise<Page<Entry>>
   get(id: string): Promise<Entry>
@@ -122,6 +134,7 @@ export interface PreferenceStore {
 export interface Services {
   auth: AuthGateway
   profile: ProfileGateway
+  notifications: ReminderNotifications
   admin: AdminGateway
   entries: EntryRepository
   labels: LabelRepository

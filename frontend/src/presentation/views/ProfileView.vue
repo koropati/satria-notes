@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // Own account: photo, name/email, password. Everything sensitive is derived or encrypted on
 // this device; the server only sees the auth key and ciphertext.
-import { Camera, KeyRound, Trash2, UserRound } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { Bell, Camera, KeyRound, Trash2, UserRound } from '@lucide/vue'
+import { computed, onMounted, ref } from 'vue'
 
+import { useNotificationsStore } from '@/application/stores/notifications'
 import { useProfileStore } from '@/application/stores/profile'
 import { useSessionStore } from '@/application/stores/session'
 import { useUiStore } from '@/application/stores/ui'
@@ -13,6 +14,23 @@ const session = useSessionStore()
 const profile = useProfileStore()
 const ui = useUiStore()
 const message = (e: unknown) => (e instanceof Error ? e.message : 'Gagal')
+
+// --- Reminder notifications (this device) ----------------------------------------------------
+const notif = useNotificationsStore()
+const notifBusy = ref(false)
+onMounted(() => void notif.refresh())
+
+async function toggleNotifications() {
+  notifBusy.value = true
+  try {
+    if (notif.status === 'on') await notif.disable()
+    else if ((await notif.enable()) === 'on') ui.toast('Notifikasi pengingat aktif di perangkat ini.')
+  } catch (e) {
+    ui.toast(message(e), 'error')
+  } finally {
+    notifBusy.value = false
+  }
+}
 
 // --- Photo ---------------------------------------------------------------------------------
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -145,6 +163,22 @@ const errorClass = 'rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-
           {{ infoBusy ? 'Menyimpan…' : 'Simpan' }}
         </button>
       </form>
+    </section>
+
+    <section :class="card" aria-labelledby="notif-h">
+      <h2 id="notif-h" class="mb-1 flex items-center gap-2 font-medium"><Bell class="size-4" /> Notifikasi pengingat</h2>
+      <p class="mb-4 text-sm text-stone-500">
+        Berlaku untuk perangkat ini saja. Judul catatan dibuka di perangkat; layanan notifikasi tidak bisa membacanya.
+      </p>
+      <p v-if="notif.status === 'unsupported'" class="text-sm text-stone-600 dark:text-stone-400">
+        Tidak tersedia di browser ini. Di iPhone/iPad, pasang dulu aplikasinya: Bagikan → Tambahkan ke Layar Utama, lalu buka dari ikon itu.
+      </p>
+      <p v-else-if="notif.status === 'denied'" class="text-sm text-stone-600 dark:text-stone-400">
+        Notifikasi diblokir. Izinkan lewat pengaturan situs di browser, lalu muat ulang halaman ini.
+      </p>
+      <button v-else class="btn-primary" :disabled="notifBusy || notif.status === 'unknown'" @click="toggleNotifications">
+        {{ notifBusy ? 'Memproses…' : notif.status === 'on' ? 'Matikan notifikasi' : 'Aktifkan notifikasi' }}
+      </button>
     </section>
 
     <section :class="card" aria-labelledby="pw-h">
